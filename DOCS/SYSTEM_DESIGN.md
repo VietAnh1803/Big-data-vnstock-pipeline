@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-Hệ thống thu thập và xử lý dữ liệu chứng khoán Việt Nam gần real-time, phục vụ dashboard và (tùy cấu hình) data warehouse trên Snowflake. Thành phần chính: **Kafka**, **Spark Structured Streaming**, **TimescaleDB** (staging time-series), **Snowflake** (BRONZE/SILVER/DW qua `snowflake-sync` + SQL tasks), **Streamlit**. UI vận hành: Kafka UI và Spark UI qua reverse proxy (Basic Auth).
+Hệ thống thu thập và xử lý dữ liệu chứng khoán Việt Nam gần real-time, phục vụ dashboard và (tùy cấu hình) data warehouse trên Snowflake. Thành phần chính: **Kafka**, **Spark Structured Streaming**, **TimescaleDB** (staging time-series), **Snowflake** (BRONZE/SILVER/DW qua `snowflake-sync`), **Streamlit**. UI vận hành: Kafka UI và Spark UI qua reverse proxy (Basic Auth).
 
 Mục tiêu chính:
 
@@ -38,7 +38,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 | Dashboard | `0.0.0.0:8501` | Streamlit |
 | Kafka UI | `127.0.0.1:18081` | Và qua proxy `/kafka/` |
 | Spark UI | `127.0.0.1:4041` | Map từ 4040; và qua proxy `/spark/` |
-| UI proxy | `127.0.0.1:18082` | Basic Auth (`KAFKA_UI_PASSWORD`) |
+| UI proxy | `127.0.0.1:18082` | Basic Auth, tài khoản đặt trong `dockerfiles/Dockerfile.nginx-reverse-proxy` |
 | Spark History | `127.0.0.1:18080` | Tùy chọn |
 | pgAdmin | `127.0.0.1:15050` | Tùy chọn |
 
@@ -49,20 +49,21 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 - Tickers: `TICKERS_FILE` (mặc định `data/top200_tickers.txt`).
 - Chu kỳ và worker: biến môi trường trong compose (`COLLECTION_INTERVAL`, `MAX_WORKERS`, v.v.).
 - Key message: ticker (partition theo mã trong cùng topic).
+- Một message là một lệnh khớp. Producer lấy trang lệnh gần nhất của mã và chỉ gửi những lệnh chưa gửi.
 
 ### 3.2 Spark → TimescaleDB
 
-- Đọc Kafka micro-batch; validate/cast; ghi JDBC vào `public.realtime_quotes`.
-- Checkpoint Spark để khôi phục offset.
+- Đọc Kafka micro-batch; validate/cast; ghi JDBC vào `public.realtime_quotes_staging`, rồi `INSERT ... ON CONFLICT DO NOTHING` sang `public.realtime_quotes`.
+- Lỗi ghi làm dừng query. Offset chưa được lưu, nên batch chạy lại sau khi container khởi động lại.
 
 ### 3.3 TimescaleDB
 
-- Chỉ khởi tạo **một** hypertable nghiệp vụ chính: `public.realtime_quotes` (xem `scripts/timescaledb_init.sql`).
+- Chỉ khởi tạo **một** hypertable nghiệp vụ chính: `public.realtime_quotes`, khóa chính `(ticker, time, trade_id)` (xem `scripts/timescaledb_init.sql`).
 - Mô hình medallion đầy đủ (BRONZE/SILVER/DW) được triển khai trên **Snowflake**, không trùng lặp bảng silver/dw rỗng trên Timescale.
 
 ### 3.4 Snowflake & đồng bộ
 
-- Job Python `consumers/snowflake_sync_job.py` (service `snowflake-sync`) đọc `public.realtime_quotes`, ghi Snowflake và merge theo pipeline đã định nghĩa trong `scripts/snowflake/*.sql`.
+- Job Python `consumers/snowflake_sync_job.py` (service `snowflake-sync`) đọc `public.realtime_quotes` theo con trỏ `row_id`, ghi và merge vào các bảng tạo bởi `scripts/snowflake/*.sql`.
 - Chi tiết: `DOCS/DWH_BLUEPRINT.md`, `DOCS/SNOWFLAKE_DWH.md`.
 
 ### 3.5 Dashboard
@@ -74,7 +75,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 
 1. **Ingestion:** Producer → Kafka `realtime_quotes`.
 2. **Processing:** Spark consumer → `public.realtime_quotes`.
-3. **Warehouse:** `snowflake-sync` → Snowflake BRONZE → task/merge SILVER → DIM/FACT.
+3. **Warehouse:** `snowflake-sync` → Snowflake BRONZE → SILVER → DIM/FACT, trong một transaction.
 4. **Serving:** Streamlit; health panel + SQL tương ứng nguồn.
 
 **Observability:** Kafka UI, Spark UI, logs, `scripts/health/check_freshness.sh` (độ trễ bản ghi mới nhất trên `public.realtime_quotes`).
@@ -87,7 +88,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 
 - Tách **realtime staging** và **warehouse** rõ ràng.
 - Tăng partition Kafka / shuffle Spark / batch JDBC khi tăng tải.
-- Snowflake: warehouse size, task schedule, incremental window.
+- Snowflake: warehouse size, chu kỳ và kích thước lô của sync job.
 
 ## 7. Hiệu năng & Tuning Checklist
 
@@ -100,7 +101,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 
 - Secrets trong `.env` (không commit); có thể dùng `scripts/security/preflight_env_check.sh`.
 - UI nội bộ bind localhost; proxy Basic Auth.
-- Snowflake: role least-privilege (`STOCK_DWH_ROLE`), xem `SECURITY_CONFIGURATION.md` nếu có trong workspace.
+- Snowflake: role least-privilege (`STOCK_DWH_ROLE`).
 
 ## 9. Roadmap (gợi ý)
 
@@ -130,4 +131,3 @@ docker exec vietnam-stock-timescaledb psql -U stock_app -d stock_db -c \
 
 - `README.md` — hướng dẫn triển khai, ports, biến môi trường.
 - `DOCS/DWH_BLUEPRINT.md`, `DOCS/SNOWFLAKE_DWH.md` — warehouse.
-- `SECURITY_CONFIGURATION.md` — nếu bạn tạo cục bộ (thường gitignore).

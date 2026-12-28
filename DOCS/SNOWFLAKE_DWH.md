@@ -15,27 +15,48 @@ Chạy các script theo thứ tự:
 1. `scripts/snowflake/01_setup.sql`
 2. `scripts/snowflake/02_tables.sql`
 3. `scripts/snowflake/04_seed_dim_date.sql`
-4. `scripts/snowflake/03_tasks.sql`
+4. `scripts/snowflake/05_bi_views.sql`
+
+`snowflake-sync` cũng tự chạy các script này khi khởi động, nên chỉ cần chạy tay khi role của job không có quyền tạo object.
 
 ## 3) Data model
 
-- `BRONZE.RAW_QUOTES`: raw ingestion.
-- `SILVER.REALTIME_QUOTES_CLEAN`: cleaned + dedup (MERGE theo `ticker + event_time`).
+- `BRONZE.RAW_QUOTES`: bản sao append-only của dòng nguồn, một dòng là một lệnh khớp.
+- `SILVER.REALTIME_QUOTES_CLEAN`: lệnh hợp lệ, MERGE theo `(ticker, event_time, trade_id)`.
 - `DW.DIM_TICKER`: dimension ticker.
 - `DW.DIM_DATE`: dimension date.
 - `DW.FACT_QUOTE_1M`: fact OHLCV theo phút.
+- `DW.SYNC_CURSOR`: `row_id` cuối cùng đã nạp.
 
-## 4) Nạp dữ liệu vào BRONZE
+## 4) Nạp dữ liệu
 
-Bạn có thể chọn một trong các cách:
+`consumers/snowflake_sync_job.py` là đường ghi duy nhất vào warehouse. Mỗi lô chạy trong một transaction:
 
-- Kafka Connector/Snowpipe Streaming (realtime).
-- Batch loader từ TimescaleDB sang Snowflake (theo lịch).
+1. Đọc các dòng có `row_id` lớn hơn `DW.SYNC_CURSOR.LAST_ROW_ID` từ TimescaleDB.
+2. Thêm vào `BRONZE.RAW_QUOTES`.
+3. MERGE các dòng hợp lệ sang `SILVER.REALTIME_QUOTES_CLEAN`.
+4. Thêm mã mới vào `DW.DIM_TICKER`.
+5. Tính lại mọi phút có dòng mới trong `DW.FACT_QUOTE_1M`, từ toàn bộ dòng Silver của phút đó.
+6. Cập nhật con trỏ.
 
-Khi có dữ liệu mới trong `BRONZE.RAW_QUOTES`, task sẽ tự động:
-- merge sang `SILVER.REALTIME_QUOTES_CLEAN`,
-- cập nhật `DW.DIM_TICKER`,
-- build incremental `DW.FACT_QUOTE_1M`.
+Bản đầu còn có `03_tasks.sql` (Streams & Tasks) làm lại bước 3 đến 5. README giải thích vì sao đường này bị bỏ.
+
+### Nâng cấp từ bản cũ
+
+Bảng cũ không có `TRADE_ID` và `SOURCE_ROW_ID`, và mỗi dòng cũ là một lần gọi API nên không chuyển đổi được. Các lệnh sau **xóa dữ liệu warehouse cũ**. Chạy chúng rồi chạy lại `02_tables.sql` và `05_bi_views.sql`:
+
+```sql
+ALTER TASK IF EXISTS STOCK_DWH.SILVER.TASK_MERGE_QUOTES_TO_SILVER SUSPEND;
+DROP TASK IF EXISTS STOCK_DWH.DW.TASK_BUILD_FACT_QUOTE_1M;
+DROP TASK IF EXISTS STOCK_DWH.DW.TASK_UPSERT_DIM_TICKER;
+DROP TASK IF EXISTS STOCK_DWH.SILVER.TASK_MERGE_QUOTES_TO_SILVER;
+DROP STREAM IF EXISTS STOCK_DWH.SILVER.REALTIME_QUOTES_STREAM;
+DROP STREAM IF EXISTS STOCK_DWH.BRONZE.RAW_QUOTES_STREAM;
+DROP TABLE IF EXISTS STOCK_DWH.BRONZE.RAW_QUOTES;
+DROP TABLE IF EXISTS STOCK_DWH.SILVER.REALTIME_QUOTES_CLEAN;
+DROP TABLE IF EXISTS STOCK_DWH.DW.FACT_QUOTE_1M;
+DROP TABLE IF EXISTS STOCK_DWH.DW.ETL_STATE;
+```
 
 ## 5) Kiểm tra nhanh
 
@@ -57,5 +78,5 @@ LIMIT 50;
 
 - Giữ `WAREHOUSE_SIZE = XSMALL`.
 - `AUTO_SUSPEND = 60` giây để giảm credit.
-- Chỉ `RESUME` task khi cần ingest.
+- Dừng `snowflake-sync` khi không cần nạp dữ liệu, vì mỗi lần đồng bộ sẽ bật warehouse.
 - Theo dõi credit trong `ADMIN -> Usage`.

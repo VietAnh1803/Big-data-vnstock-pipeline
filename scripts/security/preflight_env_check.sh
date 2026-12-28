@@ -5,7 +5,7 @@ ENV_FILE="${1:-.env}"
 EXIT_CODE=0
 
 if [[ ! -f "$ENV_FILE" ]]; then
-  echo "[FAIL] Missing $ENV_FILE. Copy from .env.sample first."
+  echo "[FAIL] Missing $ENV_FILE. Create it from the variable list in README.md first."
   exit 1
 fi
 
