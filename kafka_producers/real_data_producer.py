@@ -9,11 +9,17 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
 import pytz
+
+try:
+    from kafka_producers.trade_events import EventKey, event_key, page_to_events
+except ImportError:  # the Docker image runs this file from /app
+    from trade_events import EventKey, event_key, page_to_events
+
 try:
     # vnstock3 package namespace
     from vnstock3 import Vnstock  # type: ignore
@@ -59,7 +65,10 @@ class VietnamStockRealDataProducer:
         self.use_largecap_first = os.getenv("VNSTOCK_USE_LARGECAP_FIRST", "true").strip().lower() == "true"
         self.max_tickers_in_rotation = int(os.getenv("VNSTOCK_MAX_TICKERS_IN_ROTATION", "30"))
         self._ticker_cursor = 0
-        self._last_price_by_ticker: Dict[str, float] = {}
+        # Trades requested per call. It costs one API request whatever the size, and it
+        # must cover all trades matched between two polls of the same ticker.
+        self.intraday_page_size = int(os.getenv("VNSTOCK_INTRADAY_PAGE_SIZE", "100"))
+        self._last_page_keys: Dict[str, Set[EventKey]] = {}
         self.vn_market_holidays = self._load_vn_market_holidays()
 
         self.producer = self._init_kafka_producer()
@@ -247,97 +256,62 @@ class VietnamStockRealDataProducer:
             return True
         return False
 
-    def _fetch_real_stock_data(self, ticker: str) -> Optional[Dict[str, Any]]:
-        """Fetch real stock data from VNStock API"""
+    def _fetch_new_trades(self, ticker: str) -> List[Dict[str, Any]]:
+        """Fetch the latest trades of a ticker and keep those not published yet."""
         try:
             # Prefer vnstock v3 quote adapter.
             if self.vnstock_client is not None:
                 stock_obj = self.vnstock_client.stock(symbol=ticker, source=self.vnstock_source)
-                df = stock_obj.quote.intraday(page_size=1, show_log=False)
+                page = stock_obj.quote.intraday(page_size=self.intraday_page_size, show_log=False)
             elif vnstock_legacy is not None:
                 # Legacy fallback path for backward compatibility.
-                df = vnstock_legacy.stock_intraday_data(symbol=ticker, page_size=1)
+                page = vnstock_legacy.stock_intraday_data(symbol=ticker, page_size=self.intraday_page_size)
             else:
                 logger.error("No vnstock client available")
-                return None
-            
-            if df is not None and not df.empty:
-                latest = df.iloc[0]
-                current_time = datetime.now(self.timezone)
-                
-                # Extract data from vnstock response with tolerant column mapping.
-                try:
-                    current_price = float(
-                        latest.get('averagePrice',
-                                   latest.get('price',
-                                              latest.get('match_price',
-                                                         latest.get('close', 0))))
-                    )
-                    # Some sources (e.g., KBS intraday) only expose time/price/volume.
-                    # Prefer provider's absolute change if present; otherwise infer
-                    # from previous observed tick for the same ticker.
-                    provider_change = latest.get(
-                        'prevPriceChange',
-                        latest.get('change', latest.get('price_change', None))
-                    )
-                    inferred_prev_price = self._last_price_by_ticker.get(ticker, current_price)
-                    if provider_change is not None:
-                        change_abs = float(provider_change)
-                        base_price = current_price - change_abs
-                    else:
-                        change_abs = current_price - inferred_prev_price
-                        base_price = inferred_prev_price
-                    volume = int(latest.get('volume', latest.get('match_qtty', 0)))
-                    quote_time_raw = str(
-                        latest.get('time',
-                                   latest.get('match_time',
-                                              current_time.strftime('%H:%M:%S')))
-                    )
-                    # Keep compatibility with DB schema (quote_time VARCHAR(10)).
-                    # vnstock may return full datetime; we only keep HH:MM:SS.
-                    quote_time = quote_time_raw[-8:] if len(quote_time_raw) >= 8 else quote_time_raw
-                    
-                    # Calculate percent change safely (against base price).
-                    percent_change = (change_abs / base_price * 100) if base_price else 0
-                    self._last_price_by_ticker[ticker] = current_price
-                    
-                    return {
-                        'ticker': ticker,
-                        'price': round(current_price, 2),
-                        'volume': volume,
-                        'change': round(change_abs, 2),
-                        'percent_change': round(percent_change, 2),
-                        'high': round(current_price * 1.02, 2),  # Estimate high
-                        'low': round(current_price * 0.98, 2),   # Estimate low
-                        'open_price': round(base_price if base_price else current_price, 2),
-                        'close_price': current_price,
-                        'quote_time': quote_time,
-                        'ingest_time': current_time.isoformat(),
-                        'data_source': 'VNStock Real Data'
-                    }
-                except (KeyError, ValueError) as e:
-                    logger.warning(f"Data format issue for {ticker}: {str(e)}")
-                    return None
-            else:
-                logger.warning(f"No data returned for {ticker}")
-                return None
-                
-        except BaseException as e:
-            err_msg = str(e)
-            if "Rate limit exceeded" in err_msg or "GIỚI HẠN API ĐÃ ĐẠT TỐI ĐA" in err_msg:
-                logger.warning("VNStock rate limit reached while fetching %s", ticker)
-            logger.error(f"Error fetching real data for {ticker}: {str(e)}")
-            return None
+                return []
+        except (Exception, SystemExit) as e:  # vnstock may raise SystemExit on its rate limit
+            logger.error("Error fetching trades for %s: %s", ticker, e)
+            return []
 
-    def _publish_to_kafka(self, topic: str, data: Dict[str, Any]):
-        """Publish data to a Kafka topic"""
-        try:
-            key_bytes = (data.get('ticker') or 'NA').encode('utf-8')
-            self.producer.send(topic, key=key_bytes, value=data)
-            self.producer.flush()  # Ensure message is sent immediately
-            logger.info(f"Published to topic '{topic}': {data.get('ticker', 'N/A')}")
-        except KafkaError as e:
-            logger.error(f"Failed to publish to topic '{topic}': {e}")
+        if page is None or page.empty:
+            logger.warning(f"No data returned for {ticker}")
+            return []
+
+        events = page_to_events(page, ticker, datetime.now(self.timezone))
+        if len(events) < len(page):
+            logger.warning("%s: skipped %s trades without price, volume or time", ticker, len(page) - len(events))
+
+        seen = self._last_page_keys.get(ticker)
+        if seen is None:
+            return events
+        new_events = [event for event in events if event_key(event) not in seen]
+        if len(new_events) == len(events) >= self.intraday_page_size:
+            logger.warning(
+                "%s: no overlap with the previous poll, some trades were probably missed. "
+                "Raise VNSTOCK_INTRADAY_PAGE_SIZE or lower VNSTOCK_MAX_TICKERS_IN_ROTATION.",
+                ticker,
+            )
+        return new_events
+
+    def _publish_to_kafka(self, topic: str, ticker: str, events: List[Dict[str, Any]]) -> None:
+        """
+        Publish events and wait for the broker to acknowledge all of them.
+
+        The trades are remembered as published only after that. If a send fails the
+        exception goes to the caller and the next poll sends the same trades again;
+        the consumer ignores the ones it already has.
+        """
+        futures = [self.producer.send(topic, key=ticker.encode("utf-8"), value=event) for event in events]
+        self.producer.flush()
+        for future in futures:
+            future.get(timeout=30)
+
+        newest = {event_key(event) for event in events}
+        previous = self._last_page_keys.get(ticker, set())
+        # Keep the last two pages worth of keys: enough to recognise the next page.
+        recent = sorted(previous | newest, key=lambda key: key[1])[-2 * self.intraday_page_size:]
+        self._last_page_keys[ticker] = set(recent)
+        logger.info(f"Published to topic '{topic}': {ticker} ({len(events)} trades)")
 
     def collect_real_realtime_quotes(self):
         """Collect real-time quotes using VNStock API"""
@@ -357,32 +331,25 @@ class VietnamStockRealDataProducer:
         error_count = 0
         no_data_count = 0
 
-        def worker(ticker: str) -> Optional[Dict[str, Any]]:
-                try:
-                    return self._fetch_real_stock_data(ticker)
-                except Exception as e:
-                    logger.error(f"Error fetching {ticker}: {e}")
-                    return None
-
         # Parallel fetch to increase throughput; control workers via MAX_WORKERS
         worker_count = max(1, min(self.max_workers, len(selected_tickers), per_cycle_limit))
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            future_map = {executor.submit(worker, t): t for t in selected_tickers}
+            future_map = {executor.submit(self._fetch_new_trades, t): t for t in selected_tickers}
             for future in as_completed(future_map):
                 ticker = future_map[future]
                 try:
-                    data = future.result()
-                    if data:
-                        self._publish_to_kafka('realtime_quotes', data)
+                    events = future.result()
+                    if events:
+                        self._publish_to_kafka('realtime_quotes', ticker, events)
                         success_count += 1
                     else:
                         no_data_count += 1
                 except Exception as e:
-                    logger.error(f"Error in future for {ticker}: {e}")
+                    logger.error(f"Error publishing trades of {ticker}: {e}")
                     error_count += 1
 
         logger.info(
-            f"Cycle stats: published={success_count}, no_data={no_data_count}, errors={error_count}, "
+            f"Cycle stats: tickers_published={success_count}, no_new_trades={no_data_count}, errors={error_count}, "
             f"tickers={len(selected_tickers)}, cursor={self._ticker_cursor}"
         )
 
