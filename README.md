@@ -100,7 +100,7 @@ DAG `vnstock_warehouse` có bốn task nối tiếp:
 - **Không cần catchup:** run kế tiếp tự lấy hết phần mà các run bị lỡ để lại.
 - **Freshness:** cảnh báo khi đã quá 15 phút kể từ lúc lệnh mới nhất trong Bronze được ghi vào TimescaleDB (`INGEST_TIME`), lỗi khi quá 30 phút. Task này được bỏ qua ngoài phiên, trong 30 phút đầu mỗi phiên, ngày nghỉ và khi backfill, vì lúc đó dữ liệu cũ là bình thường.
 
-**Backfill:** trigger DAG với `from_date` và `to_date` (ngày giao dịch, tính cả hai đầu). Loader nạp những lệnh của các ngày đó mà Bronze còn thiếu, rồi dbt dựng lại Silver và fact của đúng khoảng đó. Nếu một run backfill lỗi sau khi đã nạp Bronze, test `valid_bronze_rows_are_in_silver` sẽ báo lỗi ở các run sau cho tới khi backfill được chạy lại.
+**Backfill:** trigger DAG với `from_date` và `to_date` (ngày giao dịch, tính cả hai đầu). Loader nạp những lệnh của các ngày đó mà Bronze còn thiếu, rồi dbt dựng lại Silver và fact của đúng khoảng đó. Nếu một run backfill lỗi giữa chừng, các run thường không tự bù phần đó. Một trong hai test đối chiếu (`valid_bronze_rows_are_in_silver` hoặc `fact_matches_silver`) sẽ báo lỗi ở các run sau cho tới khi backfill được chạy lại.
 
 ### Chạy thử DAG
 
@@ -120,10 +120,10 @@ Mở http://localhost:18083 để xem các run. Tài khoản là `admin`, mật 
 docker compose logs airflow | grep "Password for user"
 ```
 
-Dữ liệu mẫu gồm một giờ của hôm nay và một giờ của hôm qua. Run thường chỉ nạp phần hôm nay, vì lần chạy đầu bắt đầu từ 6 giờ gần nhất. Muốn thử backfill thì trigger với ngày hôm qua, trên giao diện hoặc bằng lệnh:
+Dữ liệu mẫu gồm một giờ của hôm nay và một giờ của hôm qua. Run thường chỉ nạp phần hôm nay, vì lần chạy đầu bắt đầu từ 6 giờ gần nhất. Muốn thử backfill thì trigger với ngày hôm qua, trên giao diện hoặc bằng lệnh sau. Thay `YYYY-MM-DD` bằng ngày đầu tiên mà `sample_trades` in ra:
 
 ```bash
-docker compose exec airflow airflow dags trigger vnstock_warehouse --conf '{"from_date": "2026-12-28", "to_date": "2026-12-28"}'
+docker compose exec airflow airflow dags trigger vnstock_warehouse --conf '{"from_date": "YYYY-MM-DD", "to_date": "YYYY-MM-DD"}'
 ```
 
 Xem kết quả, rồi dọn dẹp:

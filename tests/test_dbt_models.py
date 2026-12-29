@@ -167,6 +167,21 @@ def test_backfill_adds_old_trades_to_silver_and_the_fact(add_trades, source, bui
     assert facts(warehouse) == {("HPG", "02:15"): (24.0, 25.0, 24.0, 25.0, 150, 2)}
 
 
+def test_backfill_that_stopped_before_the_fact_is_reported(add_trades, source, build, dbt, warehouse):
+    add_trades(("HPG", utc(2, 15, 5), "old", 24.0, 50), ("HPG", utc(2, 15, 20), "a", 25.0, 100))
+    job.write_cursor(warehouse.cursor(), 1)
+    build()
+
+    day = utc(0, 0).date()
+    job.backfill(source, warehouse, day, day)
+    dbt("run", "--select", "realtime_quotes_clean", from_date="2026-01-14", to_date="2026-01-14")
+    statuses = dbt("build")
+    assert {name for name, status in statuses.items() if status == "fail"} == {"fact_matches_silver"}
+
+    build(from_date="2026-01-14", to_date="2026-01-14")
+    assert facts(warehouse) == {("HPG", "02:15"): (24.0, 25.0, 24.0, 25.0, 150, 2)}
+
+
 def test_build_fails_when_the_fact_misses_a_trade(add_trades, build, dbt, warehouse):
     add_trades(("HPG", utc(2, 15, 5), "a", 25.0, 100))
     build()
