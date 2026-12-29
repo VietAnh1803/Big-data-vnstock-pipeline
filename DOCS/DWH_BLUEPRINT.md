@@ -40,26 +40,26 @@ Nguyên tắc:
 
 - **Bronze -> Silver**:
   - Natural key: `(ticker, event_time, trade_id)`
-  - `MERGE` upsert để idempotent.
+  - dbt incremental (`merge`) để idempotent.
 - **Silver -> Fact 1m**:
   - Business key: `(ticker_sk, bucket_minute)`
   - Phút nào có dòng mới thì tính lại từ toàn bộ dòng Silver của phút đó, kể cả khi dữ liệu đến trễ.
 
 ## 4) Orchestration & Schedule
 
-- **Hiện tại**: `snowflake-sync` chạy mỗi 120 giây, gồm Bronze, Silver, `DIM_TICKER`, `FACT_QUOTE_1M` trong một transaction.
-- **Backfill job (chưa có)**:
-  - Input: date range.
-  - Output: reprocess bronze->silver->gold theo window.
+- **Hiện tại**: DAG Airflow `vnstock_warehouse`, 5 phút một lần trong giờ giao dịch: nạp Bronze, `dbt build`, kiểm tra freshness.
+- **Backfill** (đã có): trigger DAG với `from_date`, `to_date`.
+  - Nạp phần Bronze còn thiếu, dựng lại Silver và fact của khoảng ngày đó.
 
 ## 5) Data Quality Gates
 
-Bắt buộc ở SILVER/GOLD:
+Bắt buộc ở SILVER/GOLD. Đã có dưới dạng dbt test trong `warehouse/`, trừ định dạng mã: model Silver lọc theo định dạng này nên không cần test riêng.
 - `not_null`: `ticker`, `event_time`, `price`, `volume`
 - `accepted_values`: ticker format `^[A-Z]{2,5}$`
 - `range`: `price > 0`, `volume >= 0`
 - `uniqueness`: `(ticker, event_time, trade_id)` trên SILVER
-- `freshness`: max lag theo SLA
+- `freshness`: max lag theo SLA (hiện cảnh báo ở 15 phút, lỗi ở 30 phút)
+- `reconciliation`: Silver đủ dòng so với Bronze, fact khớp khối lượng và số lệnh với Silver
 
 KPI vận hành:
 - ingest lag (`now - max(event_time)`)
@@ -99,7 +99,7 @@ KPI vận hành:
 3. Run shadow mode: build gold song song, chưa switch dashboard.
 4. Reconcile metrics giữa dashboard cũ và gold marts.
 5. Cutover dashboard sang gold.
-6. Enable backfill runbook + incident playbook.
+6. Backfill (done, xem `DOCS/SNOWFLAKE_DWH.md`) + incident playbook.
 
 ## 10) Definition of Done
 

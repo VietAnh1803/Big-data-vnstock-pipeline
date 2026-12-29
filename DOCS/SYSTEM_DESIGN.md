@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-Hệ thống thu thập và xử lý dữ liệu chứng khoán Việt Nam gần real-time, phục vụ dashboard và (tùy cấu hình) data warehouse trên Snowflake. Thành phần chính: **Kafka**, **Spark Structured Streaming**, **TimescaleDB** (staging time-series), **Snowflake** (BRONZE/SILVER/DW qua `snowflake-sync`), **Streamlit**. UI vận hành: Kafka UI và Spark UI qua reverse proxy (Basic Auth).
+Hệ thống thu thập và xử lý dữ liệu chứng khoán Việt Nam gần real-time, phục vụ dashboard và (tùy cấu hình) data warehouse trên Snowflake. Thành phần chính: **Kafka**, **Spark Structured Streaming**, **TimescaleDB** (staging time-series), **Snowflake** (BRONZE/SILVER/DW), **Airflow** và **dbt** (nạp và dựng warehouse), **Streamlit**. UI vận hành: Kafka UI và Spark UI qua reverse proxy (Basic Auth).
 
 Mục tiêu chính:
 
@@ -22,7 +22,7 @@ Spark Structured Streaming (micro-batch ~15s)
    ↓
 TimescaleDB  public.realtime_quotes  (staging hypertable)
    ↓
-snowflake-sync (incremental)  →  Snowflake BRONZE.RAW_QUOTES  →  SILVER  →  DW (DIM/FACT)
+Airflow DAG vnstock_warehouse:  loader  →  Snowflake BRONZE.RAW_QUOTES  →  dbt  →  SILVER  →  DW (DIM/FACT)
    ↓
 Streamlit  (DASHBOARD_DATA_SOURCE=snowflake | legacy Timescale)
 
@@ -39,6 +39,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 | Kafka UI | `127.0.0.1:18081` | Và qua proxy `/kafka/` |
 | Spark UI | `127.0.0.1:4041` | Map từ 4040; và qua proxy `/spark/` |
 | UI proxy | `127.0.0.1:18082` | Basic Auth, tài khoản đặt trong `dockerfiles/Dockerfile.nginx-reverse-proxy` |
+| Airflow | `127.0.0.1:18083` | DAG `vnstock_warehouse`, tắt theo mặc định |
 | Spark History | `127.0.0.1:18080` | Tùy chọn |
 | pgAdmin | `127.0.0.1:15050` | Tùy chọn |
 
@@ -63,7 +64,9 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 
 ### 3.4 Snowflake & đồng bộ
 
-- Job Python `consumers/snowflake_sync_job.py` (service `snowflake-sync`) đọc `public.realtime_quotes` theo con trỏ `row_id`, ghi và merge vào các bảng tạo bởi `scripts/snowflake/*.sql`.
+- `consumers/snowflake_sync_job.py` đọc `public.realtime_quotes` theo con trỏ `row_id` và ghi vào Bronze.
+- dbt project `warehouse/` dựng Silver, dimension và fact từ Bronze.
+- DAG `dags/vnstock_warehouse.py` chạy hai bước trên theo thứ tự, rồi kiểm tra freshness.
 - Chi tiết: `DOCS/DWH_BLUEPRINT.md`, `DOCS/SNOWFLAKE_DWH.md`.
 
 ### 3.5 Dashboard
@@ -75,10 +78,10 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 
 1. **Ingestion:** Producer → Kafka `realtime_quotes`.
 2. **Processing:** Spark consumer → `public.realtime_quotes`.
-3. **Warehouse:** `snowflake-sync` → Snowflake BRONZE → SILVER → DIM/FACT, trong một transaction.
+3. **Warehouse:** Airflow chạy loader (BRONZE), rồi `dbt build` (SILVER → DIM/FACT kèm data test), rồi kiểm tra freshness.
 4. **Serving:** Streamlit; health panel + SQL tương ứng nguồn.
 
-**Observability:** Kafka UI, Spark UI, logs, `scripts/health/check_freshness.sh` (độ trễ bản ghi mới nhất trên `public.realtime_quotes`).
+**Observability:** Kafka UI, Spark UI, Airflow UI, logs, `scripts/health/check_freshness.sh` (độ trễ bản ghi mới nhất trên `public.realtime_quotes`).
 
 ## 5. Lý do chọn Tech Stack
 
@@ -88,7 +91,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 
 - Tách **realtime staging** và **warehouse** rõ ràng.
 - Tăng partition Kafka / shuffle Spark / batch JDBC khi tăng tải.
-- Snowflake: warehouse size, chu kỳ và kích thước lô của sync job.
+- Snowflake: warehouse size, lịch của DAG và kích thước lô của loader.
 
 ## 7. Hiệu năng & Tuning Checklist
 
@@ -105,7 +108,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 
 ## 9. Roadmap (gợi ý)
 
-- Alerting freshness/DQ; Great Expectations hoặc tương đương.
+- Gửi cảnh báo khi DAG lỗi (freshness và data test hiện chỉ báo trong Airflow).
 - Grafana/Metabase; API read-only cho bên thứ ba.
 
 ## 10. Ops playbook
