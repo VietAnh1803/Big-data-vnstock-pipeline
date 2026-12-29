@@ -1,0 +1,18 @@
+# Credentials come from the environment only. SNOWFLAKE_HOST, PORT and PROTOCOL are set by the
+# tests and the demo, which run on the fakesnow emulator.
+vnstock_warehouse:
+  target: snowflake
+  outputs:
+    snowflake:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      password: "{{ env_var('SNOWFLAKE_PASSWORD') }}"
+      role: "{{ env_var('SNOWFLAKE_ROLE', '') }}"
+      warehouse: "{{ env_var('SNOWFLAKE_WAREHOUSE', 'STOCK_WH') }}"
+      database: "{{ env_var('SNOWFLAKE_DATABASE', 'STOCK_DWH') }}"
+      schema: DW
+      threads: 4
+      host: "{{ env_var('SNOWFLAKE_HOST', '') }}"
+      port: "{{ env_var('SNOWFLAKE_PORT', '443') | as_number }}"
+      protocol: "{{ env_var('SNOWFLAKE_PROTOCOL', 'https') }}"

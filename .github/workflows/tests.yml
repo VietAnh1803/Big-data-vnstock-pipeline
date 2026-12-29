@@ -33,10 +33,34 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements/warehouse.txt
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
       - run: pip install -r requirements-dev.txt
       - run: pytest -v
+
+  # Runs the DAG in the real Airflow image, on TimescaleDB and the Snowflake emulator.
+  airflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_FILE: docker-compose.demo.yml
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build --wait
+      - name: DAG import and schedule rules
+        run: docker compose exec -T airflow sh -c "pip install -q pytest==8.4.2 && python -m pytest -v -p no:cacheprovider airflow_tests"
+      - name: Normal run
+        run: |
+          docker compose exec -T airflow /opt/warehouse/bin/python -m tests.sample_trades
+          docker compose exec -T airflow airflow dags test vnstock_warehouse
+      - name: Backfill of yesterday
+        run: |
+          day=$(TZ=Asia/Ho_Chi_Minh date -d yesterday +%F)
+          docker compose exec -T airflow airflow dags test vnstock_warehouse --conf "{\"from_date\": \"$day\", \"to_date\": \"$day\"}"
+      - if: failure()
+        run: docker compose logs --tail 200

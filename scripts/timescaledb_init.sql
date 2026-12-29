@@ -1,12 +1,12 @@
 -- TimescaleDB initialization for the stock pipeline.
 -- Single write path: Spark consumer -> public.realtime_quotes_staging -> public.realtime_quotes.
--- Medallion (BRONZE/SILVER/DW) lives on Snowflake; see scripts/snowflake/ and snowflake-sync.
+-- Medallion (BRONZE/SILVER/DW) lives on Snowflake; see consumers/snowflake_sync_job.py and warehouse/.
 
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 
 -- One row per matched trade.
 CREATE TABLE IF NOT EXISTS public.realtime_quotes (
-    row_id BIGSERIAL,                       -- load order, used as the cursor of snowflake-sync
+    row_id BIGSERIAL,                       -- load order, used as the cursor of the Bronze loader
     time TIMESTAMPTZ NOT NULL,              -- match time from the provider, not the polling time
     ticker VARCHAR(10) NOT NULL,
     trade_id TEXT NOT NULL,                 -- tells apart trades of the same second

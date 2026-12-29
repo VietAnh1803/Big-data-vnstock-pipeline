@@ -138,7 +138,7 @@ def test_retried_batch_is_neither_lost_nor_duplicated(spark, consumer, pg, monke
 
 @pytest.mark.postgres
 def test_row_id_grows_with_every_batch(spark, consumer, pg):
-    """snowflake-sync reads by row_id, so a late trade must get a higher one."""
+    """The Bronze loader reads by row_id, so a late trade must get a higher one."""
     consumer.write_to_postgres(clean(spark, consumer, VALID), 1)
     late = {**VALID, "trade_time": "2026-01-14T09:00:00+07:00", "trade_id": "late"}
     consumer.write_to_postgres(clean(spark, consumer, late), 2)

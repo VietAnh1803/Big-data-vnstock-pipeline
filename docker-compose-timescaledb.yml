@@ -170,11 +170,12 @@ services:
       timeout: 10s
       retries: 3
 
-  snowflake-sync:
+  # Airflow - loads Snowflake Bronze and runs dbt (DAG vnstock_warehouse, paused until enabled)
+  airflow:
     build:
       context: .
-      dockerfile: dockerfiles/Dockerfile.snowflake-sync
-    container_name: vietnam-stock-snowflake-sync
+      dockerfile: dockerfiles/Dockerfile.airflow
+    container_name: vietnam-stock-airflow
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -187,16 +188,25 @@ services:
       SNOWFLAKE_ACCOUNT: ${SNOWFLAKE_ACCOUNT}
       SNOWFLAKE_USER: ${SNOWFLAKE_USER}
       SNOWFLAKE_PASSWORD: ${SNOWFLAKE_PASSWORD}
-      SNOWFLAKE_ROLE: ${SNOWFLAKE_ROLE}
-      SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE}
-      SNOWFLAKE_DATABASE: ${SNOWFLAKE_DATABASE}
-      SNOWFLAKE_SYNC_INTERVAL_SECONDS: ${SNOWFLAKE_SYNC_INTERVAL_SECONDS:-120}
+      SNOWFLAKE_ROLE: ${SNOWFLAKE_ROLE:-STOCK_DWH_ROLE}
+      SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE:-STOCK_WH}
+      SNOWFLAKE_DATABASE: ${SNOWFLAKE_DATABASE:-STOCK_DWH}
       SNOWFLAKE_BOOTSTRAP_LOOKBACK_HOURS: ${SNOWFLAKE_BOOTSTRAP_LOOKBACK_HOURS:-6}
       SNOWFLAKE_SYNC_BATCH_LIMIT: ${SNOWFLAKE_SYNC_BATCH_LIMIT:-5000}
-      LOG_LEVEL: INFO
+      VN_MARKET_HOLIDAYS: ${VN_MARKET_HOLIDAYS:-}
+    ports:
+      - "127.0.0.1:18083:8080"
+    volumes:
+      - airflow_data:/opt/airflow
     networks:
       - vietnam-stock-network
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
 
   # Dashboard - SSI style
   dashboard:
@@ -349,4 +359,6 @@ volumes:
   spark_checkpoint:
     driver: local
   pgadmin_data:
+    driver: local
+  airflow_data:
     driver: local

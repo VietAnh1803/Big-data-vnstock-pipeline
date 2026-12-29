@@ -1,0 +1,26 @@
+models:
+  - name: realtime_quotes_clean
+    description: Validated trades, one row per (TICKER, EVENT_TIME, TRADE_ID).
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [TICKER, EVENT_TIME, TRADE_ID]
+    columns:
+      - name: SOURCE_ROW_ID
+        data_tests: [not_null]
+      - name: EVENT_TIME
+        data_tests: [not_null]
+      - name: TICKER
+        data_tests: [not_null]
+      - name: TRADE_ID
+        data_tests: [not_null]
+      - name: PRICE
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 0, inclusive: false}
+      - name: VOLUME
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 0}

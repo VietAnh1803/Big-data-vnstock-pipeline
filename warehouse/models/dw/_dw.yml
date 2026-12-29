@@ -1,0 +1,55 @@
+models:
+  - name: dim_ticker
+    description: Tickers seen in Silver. One current row per ticker; history is not tracked yet.
+    columns:
+      - name: TICKER_SK
+        data_tests: [unique, not_null]
+      - name: TICKER_CODE
+        data_tests: [unique, not_null]
+
+  - name: dim_date
+    description: Calendar, DATE_SK = YYYYMMDD.
+    columns:
+      - name: DATE_SK
+        data_tests: [unique, not_null]
+
+  - name: fact_quote_1m
+    description: One-minute OHLCV, one row per ticker and minute.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [TICKER_SK, BUCKET_MINUTE]
+      - dbt_utils.expression_is_true:
+          name: fact_quote_1m_ohlc_is_consistent
+          arguments:
+            expression: "LOW_PRICE <= least(OPEN_PRICE, CLOSE_PRICE) and HIGH_PRICE >= greatest(OPEN_PRICE, CLOSE_PRICE)"
+    columns:
+      - name: TICKER_SK
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: ref('dim_ticker'), field: TICKER_SK}
+      - name: DATE_SK
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: ref('dim_date'), field: DATE_SK}
+      - name: BUCKET_MINUTE
+        data_tests: [not_null]
+      - name: LOW_PRICE
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 0, inclusive: false}
+      - name: VOLUME
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 0}
+      - name: SOURCE_ROWS
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 1}
+
+  - name: vw_fact_quote_1m_enriched
+    description: Fact with ticker codes and the change against the previous minute.

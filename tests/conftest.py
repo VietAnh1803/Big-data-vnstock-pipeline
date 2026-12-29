@@ -1,21 +1,27 @@
 """
 Shared fixtures.
 
-- Snowflake is replaced by fakesnow, which runs the job's real SQL on DuckDB.
+- Snowflake is replaced by the fakesnow server. The loader and dbt-snowflake connect to it as
+  they would to a real account, and fakesnow runs their SQL on DuckDB.
 - The source table runs on DuckDB by default. When TEST_POSTGRES_URL points to a
-  TimescaleDB server, the same sync tests also run on the real schema.
+  TimescaleDB server, the loader tests also run on the real schema.
 """
 
 import os
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import duckdb
 import psycopg2
 import pytest
+from emulator import reset, snowflake_emulator
+
+from consumers import snowflake_sync_job as job
 
 ROOT = Path(__file__).resolve().parents[1]
-os.environ["SNOWFLAKE_SQL_DIR"] = str(ROOT / "scripts" / "snowflake")
+DBT_PROJECT = ROOT / "warehouse"
 
 POSTGRES_URL = os.getenv("TEST_POSTGRES_URL", "")
 
@@ -25,7 +31,7 @@ def utc(hour, minute, second=0):
 
 
 class DuckCursor:
-    """Just enough of the psycopg2 cursor for the sync job."""
+    """Just enough of the psycopg2 cursor for the loader."""
 
     def __init__(self, conn):
         self._cur = conn.cursor()
@@ -81,7 +87,7 @@ def pg():
 
 @pytest.fixture(params=["duckdb", pytest.param("postgres", marks=pytest.mark.postgres)])
 def source(request):
-    """The realtime_quotes table that snowflake-sync reads."""
+    """The realtime_quotes table that the loader reads."""
     if request.param == "postgres":
         return request.getfixturevalue("pg")
     return DuckSource()
@@ -102,3 +108,34 @@ def add_trades(source):
         cur.close()
 
     return add
+
+
+@pytest.fixture(scope="session")
+def emulator():
+    with snowflake_emulator() as env, pytest.MonkeyPatch.context() as patch:
+        for name, value in env.items():
+            patch.setenv(name, value)
+        yield
+
+
+@pytest.fixture
+def warehouse(emulator):
+    """Connection to an empty warehouse whose cursor is at the first row."""
+    conn = job.get_sf_conn()
+    reset(conn)
+    job.create_tables(conn)
+    # Start at the first row whatever the date of the test data is.
+    conn.cursor().execute("INSERT INTO DW.SYNC_CURSOR (CURSOR_KEY, LAST_ROW_ID) VALUES (%s, 0)", (job.CURSOR_KEY,))
+    conn.commit()
+    yield conn
+    conn.close()
+
+
+@pytest.fixture(scope="session")
+def dbt_packages():
+    if not (DBT_PROJECT / "dbt_packages").exists():
+        subprocess.run([Path(sys.executable).with_name("dbt"), "deps"], cwd=DBT_PROJECT, check=True)
+
+
+def query(conn, sql):
+    return conn.cursor().execute(sql).fetchall()

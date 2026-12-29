@@ -26,7 +26,7 @@ QUOTE_COLUMNS = [
 ]
 
 # The advisory lock lets one batch commit at a time, so row_id grows in commit order.
-# snowflake-sync relies on that: once it has read row N, no row below N can appear later.
+# The Bronze loader relies on that: once it has read row N, no row below N can appear later.
 LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('public.realtime_quotes'))"
 UPSERT_SQL = f"""
     INSERT INTO public.realtime_quotes ({", ".join(QUOTE_COLUMNS)})

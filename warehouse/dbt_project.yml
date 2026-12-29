@@ -1,0 +1,22 @@
+name: vnstock_warehouse
+version: "1.0.0"
+profile: vnstock_warehouse
+
+flags:
+  send_anonymous_usage_stats: false
+
+vars:
+  # Set both to rebuild a range of trading days, YYYY-MM-DD, both ends included.
+  from_date: null
+  to_date: null
+
+models:
+  vnstock_warehouse:
+    +materialized: incremental
+    +transient: false
+    staging:
+      +materialized: ephemeral
+    silver:
+      +schema: SILVER
+    dw:
+      +schema: DW

@@ -1,0 +1,15 @@
+sources:
+  - name: bronze
+    schema: BRONZE
+    tables:
+      - name: RAW_QUOTES
+        description: >
+          Append-only copy of public.realtime_quotes, one row per matched trade, loaded by
+          consumers/snowflake_sync_job.py. It keeps invalid rows, so it has no data tests.
+        config:
+          # Time the trade reached TimescaleDB. It gets old when the producer, Spark or the loader
+          # stops, and a backfill of old rows does not hide that.
+          loaded_at_field: INGEST_TIME
+          freshness:
+            warn_after: {count: 15, period: minute}
+            error_after: {count: 30, period: minute}
