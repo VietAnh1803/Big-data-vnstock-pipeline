@@ -52,7 +52,9 @@ class VietnamStockSparkConsumer:
         self.kafka_config = {
             "kafka.bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", "vietnam-stock-kafka:9092"),
             "subscribe": "realtime_quotes",
-            "startingOffsets": "latest",
+            # Used only when there is no checkpoint yet. "latest" would skip the trades the
+            # producer sent before this query first started.
+            "startingOffsets": "earliest",
             "failOnDataLoss": "false",
             # Control per-trigger offsets for stability
             "maxOffsetsPerTrigger": os.getenv("MAX_OFFSETS_PER_TRIGGER", "50000")
