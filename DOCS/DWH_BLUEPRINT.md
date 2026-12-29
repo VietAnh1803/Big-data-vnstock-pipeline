@@ -1,6 +1,6 @@
 # DWH Blueprint
 
-Mục tiêu: biến pipeline hiện tại thành kiến trúc production-grade cho realtime + analytics.
+Tài liệu này mô tả kiến trúc **mục tiêu**. Những gì đang chạy được ghi trong `README.md`.
 
 ## 1) Target Architecture
 
@@ -16,13 +16,13 @@ Nguyên tắc:
 
 ### BRONZE (immutable landing)
 - `BRONZE.RAW_QUOTES`
-  - Cột chính: `event_time`, `ingest_time`, `ticker`, `price`, `volume`, `quote_time`
-  - Metadata: `kafka_topic`, `kafka_partition`, `kafka_offset`, `raw_payload`
+  - Cột chính: `event_time`, `ingest_time`, `ticker`, `trade_id`, `price`, `volume`, `quote_time`
+  - Metadata: `source_row_id` (dòng nguồn trong TimescaleDB)
   - Mục đích: replay/audit, không sửa record.
 
 ### SILVER (clean canonical)
 - `SILVER.REALTIME_QUOTES_CLEAN`
-  - Key logic: `ticker + event_time`
+  - Key logic: `ticker + event_time + trade_id`
   - Chuẩn hóa timezone, cast type, quality filter (`price > 0`, `volume >= 0`)
   - Dedup + merge incremental.
 
@@ -39,21 +39,16 @@ Nguyên tắc:
 ## 3) Keys & Merge Strategy
 
 - **Bronze -> Silver**:
-  - Natural key: `(ticker, event_time)`
+  - Natural key: `(ticker, event_time, trade_id)`
   - `MERGE` upsert để idempotent.
 - **Silver -> Fact 1m**:
   - Business key: `(ticker_sk, bucket_minute)`
-  - Update nếu late data đến.
-
-Hash kiểm soát thay đổi:
-- `record_hash = sha2(concat(ticker, event_time, price, volume), 256)`.
+  - Phút nào có dòng mới thì tính lại từ toàn bộ dòng Silver của phút đó, kể cả khi dữ liệu đến trễ.
 
 ## 4) Orchestration & Schedule
 
-- **Task 1 (1 phút)**: Merge `BRONZE -> SILVER`.
-- **Task 2 (after Task 1)**: Upsert `DIM_TICKER`.
-- **Task 3 (after Task 2)**: Build/merge `FACT_QUOTE_1M`.
-- **Backfill job (manual/scheduled)**:
+- **Hiện tại**: `snowflake-sync` chạy mỗi 120 giây, gồm Bronze, Silver, `DIM_TICKER`, `FACT_QUOTE_1M` trong một transaction.
+- **Backfill job (chưa có)**:
   - Input: date range.
   - Output: reprocess bronze->silver->gold theo window.
 
@@ -63,14 +58,14 @@ Bắt buộc ở SILVER/GOLD:
 - `not_null`: `ticker`, `event_time`, `price`, `volume`
 - `accepted_values`: ticker format `^[A-Z]{2,5}$`
 - `range`: `price > 0`, `volume >= 0`
-- `uniqueness`: `(ticker, event_time)` trên SILVER
+- `uniqueness`: `(ticker, event_time, trade_id)` trên SILVER
 - `freshness`: max lag theo SLA
 
 KPI vận hành:
 - ingest lag (`now - max(event_time)`)
 - row throughput/min
 - duplicate rate
-- task failure rate
+- sync failure rate
 - late-arrival rate
 
 ## 6) SLA/SLO đề xuất
@@ -100,7 +95,7 @@ KPI vận hành:
 ## 9) Rollout Plan
 
 1. Stabilize ingest (done): vnstock v3 + rate limit aware.
-2. Create and validate Snowflake schemas/tables/tasks.
+2. Create and validate Snowflake schemas/tables.
 3. Run shadow mode: build gold song song, chưa switch dashboard.
 4. Reconcile metrics giữa dashboard cũ và gold marts.
 5. Cutover dashboard sang gold.

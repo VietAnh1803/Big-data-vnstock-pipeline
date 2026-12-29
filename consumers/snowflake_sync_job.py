@@ -3,11 +3,22 @@
 Incremental sync from local TimescaleDB to Snowflake DWH.
 Source: public.realtime_quotes
 Target: STOCK_DWH.BRONZE/SILVER/DW
+
+How a sync stays correct:
+- The cursor is realtime_quotes.row_id, not a timestamp. It is unique and grows in commit
+  order, so LIMIT cannot cut through rows with equal values, and a trade that arrives
+  late still gets a higher row_id than everything already synced.
+- Bronze, Silver, dimension, fact and the cursor change in one Snowflake transaction. After
+  a crash the same rows are read again and nothing is loaded twice.
+- The fact is rebuilt for every minute the batch touches, from all Silver rows of that
+  minute, so a minute split over two syncs ends up complete.
 """
 
 import os
 import time
 import logging
+from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
 
 import psycopg2
@@ -24,6 +35,9 @@ logger = logging.getLogger("snowflake_sync")
 SYNC_INTERVAL_SECONDS = int(os.getenv("SNOWFLAKE_SYNC_INTERVAL_SECONDS", "120"))
 BOOTSTRAP_LOOKBACK_HOURS = int(os.getenv("SNOWFLAKE_BOOTSTRAP_LOOKBACK_HOURS", "6"))
 BATCH_LIMIT = int(os.getenv("SNOWFLAKE_SYNC_BATCH_LIMIT", "5000"))
+SQL_DIR = Path(os.getenv("SNOWFLAKE_SQL_DIR", "/app/scripts/snowflake"))
+SETUP_SCRIPTS = ("01_setup.sql", "02_tables.sql", "04_seed_dim_date.sql", "05_bi_views.sql")
+CURSOR_KEY = "TS_TO_SF_BRONZE"
 
 
 def get_pg_conn():
@@ -54,6 +68,7 @@ def get_sf_conn():
                 role=requested_role,
                 warehouse=warehouse,
                 database=database,
+                autocommit=False,
             )
         except Exception as e:
             logger.warning("Role '%s' is not usable, fallback to default role login: %s", requested_role, e)
@@ -64,6 +79,7 @@ def get_sf_conn():
         password=password,
         warehouse=warehouse,
         database=database,
+        autocommit=False,
     )
 
 
@@ -80,187 +96,206 @@ def ensure_snowflake_setup(cur):
                 return
             raise
 
-    for p in [
-        "/app/scripts/snowflake/01_setup.sql",
-        "/app/scripts/snowflake/02_tables.sql",
-        "/app/scripts/snowflake/04_seed_dim_date.sql",
-        "/app/scripts/snowflake/05_bi_views.sql",
-    ]:
-        sql = Path(p).read_text(encoding="utf-8")
+    for script in SETUP_SCRIPTS:
+        sql = (SQL_DIR / script).read_text(encoding="utf-8")
         for stmt in [s.strip() for s in sql.split(";") if s.strip()]:
             execute_with_privilege_fallback(stmt)
 
     cur.execute("USE DATABASE STOCK_DWH")
     cur.execute("USE WAREHOUSE STOCK_WH")
-    cur.execute("CREATE SCHEMA IF NOT EXISTS DW")
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS DW.ETL_STATE (
-          STATE_KEY STRING PRIMARY KEY,
-          WATERMARK TIMESTAMP_TZ,
-          UPDATED_AT TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-        )
-        """
-    )
-    cur.execute(
-        """
-        MERGE INTO DW.ETL_STATE t
-        USING (
-          SELECT 'TS_TO_SF_BRONZE' AS STATE_KEY,
-                 DATEADD(hour, -%s, CURRENT_TIMESTAMP()) AS WATERMARK
-        ) s
-        ON t.STATE_KEY = s.STATE_KEY
-        WHEN NOT MATCHED THEN INSERT (STATE_KEY, WATERMARK, UPDATED_AT)
-        VALUES (s.STATE_KEY, s.WATERMARK, CURRENT_TIMESTAMP())
-        """,
-        (BOOTSTRAP_LOOKBACK_HOURS,),
-    )
 
 
-def get_watermark(cur):
-    cur.execute("SELECT WATERMARK FROM DW.ETL_STATE WHERE STATE_KEY = 'TS_TO_SF_BRONZE'")
-    row = cur.fetchone()
-    return row[0]
-
-
-def set_watermark(cur, wm):
-    cur.execute(
-        """
-        UPDATE DW.ETL_STATE
-        SET WATERMARK = %s, UPDATED_AT = CURRENT_TIMESTAMP()
-        WHERE STATE_KEY = 'TS_TO_SF_BRONZE'
-        """,
-        (wm,),
-    )
-
-
-def sync_once(pg_cur, sf_cur):
-    wm = get_watermark(sf_cur)
+def read_cursor(pg_cur, sf_cur) -> int:
+    """Return the last synced row_id; on the first run start at the lookback window."""
+    sf_cur.execute("SELECT LAST_ROW_ID FROM DW.SYNC_CURSOR WHERE CURSOR_KEY = %s", (CURSOR_KEY,))
+    row = sf_cur.fetchone()
+    if row is not None:
+        return int(row[0])
 
     pg_cur.execute(
         """
-        SELECT time, COALESCE(ingest_time, now()), ticker, price, volume, change,
-               percent_change, high, low, open_price, close_price, quote_time, data_source
-        FROM public.realtime_quotes
-        WHERE time > %s
-        ORDER BY time ASC
-        LIMIT %s
+        SELECT COALESCE(
+                 (SELECT MIN(row_id) - 1 FROM public.realtime_quotes
+                  WHERE time >= now() - %s * INTERVAL '1 hour'),
+                 (SELECT MAX(row_id) FROM public.realtime_quotes),
+                 0)
         """,
-        (wm, BATCH_LIMIT),
+        (BOOTSTRAP_LOOKBACK_HOURS,),
     )
+    start = int(pg_cur.fetchone()[0])
+    sf_cur.execute(
+        "INSERT INTO DW.SYNC_CURSOR (CURSOR_KEY, LAST_ROW_ID) VALUES (%s, %s)", (CURSOR_KEY, start)
+    )
+    return start
+
+
+def write_cursor(sf_cur, last_row_id: int) -> None:
+    sf_cur.execute(
+        """
+        UPDATE DW.SYNC_CURSOR
+        SET LAST_ROW_ID = %s, UPDATED_AT = CURRENT_TIMESTAMP()
+        WHERE CURSOR_KEY = %s
+        """,
+        (last_row_id, CURSOR_KEY),
+    )
+
+
+SELECT_BATCH_SQL = """
+    SELECT row_id, time, ingest_time, ticker, trade_id, price, volume, change,
+           percent_change, high, low, open_price, close_price, quote_time, data_source
+    FROM public.realtime_quotes
+    WHERE row_id > %s
+    ORDER BY row_id
+    LIMIT %s
+"""
+
+INSERT_BRONZE_SQL = """
+    INSERT INTO BRONZE.RAW_QUOTES (
+      SOURCE_ROW_ID, EVENT_TIME, INGEST_TIME, TICKER, TRADE_ID, PRICE, VOLUME, CHANGE,
+      PERCENT_CHANGE, HIGH, LOW, OPEN_PRICE, CLOSE_PRICE, QUOTE_TIME, DATA_SOURCE
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+"""
+
+# The statements below take the same parameters: the row_id range of the batch, and its
+# event-time range (whole minutes), which lets Snowflake prune micro-partitions.
+MERGE_SILVER_SQL = """
+    MERGE INTO SILVER.REALTIME_QUOTES_CLEAN t
+    USING (
+      SELECT
+        SOURCE_ROW_ID, EVENT_TIME,
+        COALESCE(INGEST_TIME, CURRENT_TIMESTAMP()) AS INGEST_TIME,
+        TICKER, TRADE_ID, PRICE, VOLUME, CHANGE, PERCENT_CHANGE, HIGH, LOW, OPEN_PRICE, CLOSE_PRICE,
+        COALESCE(DATA_SOURCE, 'vnstock') AS DATA_SOURCE
+      FROM BRONZE.RAW_QUOTES
+      WHERE SOURCE_ROW_ID > %(after_row_id)s AND SOURCE_ROW_ID <= %(last_row_id)s
+        AND EVENT_TIME IS NOT NULL
+        AND TRADE_ID IS NOT NULL
+        AND REGEXP_LIKE(TICKER, '^[A-Z]{2,5}$')
+        AND PRICE > 0
+        AND VOLUME >= 0
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY TICKER, EVENT_TIME, TRADE_ID ORDER BY SOURCE_ROW_ID DESC
+      ) = 1
+    ) s
+    ON t.TICKER = s.TICKER AND t.EVENT_TIME = s.EVENT_TIME AND t.TRADE_ID = s.TRADE_ID
+    WHEN MATCHED THEN UPDATE SET
+      SOURCE_ROW_ID = s.SOURCE_ROW_ID, INGEST_TIME = s.INGEST_TIME, PRICE = s.PRICE, VOLUME = s.VOLUME,
+      CHANGE = s.CHANGE, PERCENT_CHANGE = s.PERCENT_CHANGE, HIGH = s.HIGH, LOW = s.LOW,
+      OPEN_PRICE = s.OPEN_PRICE, CLOSE_PRICE = s.CLOSE_PRICE, DATA_SOURCE = s.DATA_SOURCE
+    WHEN NOT MATCHED THEN INSERT (
+      SOURCE_ROW_ID, EVENT_TIME, INGEST_TIME, TICKER, TRADE_ID, PRICE, VOLUME, CHANGE, PERCENT_CHANGE,
+      HIGH, LOW, OPEN_PRICE, CLOSE_PRICE, DATA_SOURCE
+    ) VALUES (
+      s.SOURCE_ROW_ID, s.EVENT_TIME, s.INGEST_TIME, s.TICKER, s.TRADE_ID, s.PRICE, s.VOLUME, s.CHANGE,
+      s.PERCENT_CHANGE, s.HIGH, s.LOW, s.OPEN_PRICE, s.CLOSE_PRICE, s.DATA_SOURCE
+    )
+"""
+
+MERGE_DIM_TICKER_SQL = """
+    MERGE INTO DW.DIM_TICKER d
+    USING (
+      SELECT DISTINCT TICKER
+      FROM SILVER.REALTIME_QUOTES_CLEAN
+      WHERE SOURCE_ROW_ID > %(after_row_id)s AND SOURCE_ROW_ID <= %(last_row_id)s
+        AND EVENT_TIME >= %(from_time)s AND EVENT_TIME < %(to_time)s
+    ) s
+    ON d.TICKER_CODE = s.TICKER AND d.IS_CURRENT = TRUE
+    WHEN NOT MATCHED THEN INSERT (TICKER_CODE, IS_ACTIVE, VALID_FROM, IS_CURRENT)
+    VALUES (s.TICKER, TRUE, CURRENT_TIMESTAMP(), TRUE)
+"""
+
+# High and low come from observed trade prices. Trades have a precision of one second, so
+# SOURCE_ROW_ID breaks ties when the first or last second of a minute has several trades.
+MERGE_FACT_SQL = """
+    MERGE INTO DW.FACT_QUOTE_1M f
+    USING (
+      WITH affected AS (
+        SELECT DISTINCT TICKER, DATE_TRUNC('MINUTE', EVENT_TIME) AS BUCKET_MINUTE
+        FROM SILVER.REALTIME_QUOTES_CLEAN
+        WHERE SOURCE_ROW_ID > %(after_row_id)s AND SOURCE_ROW_ID <= %(last_row_id)s
+          AND EVENT_TIME >= %(from_time)s AND EVENT_TIME < %(to_time)s
+      ),
+      minute_trades AS (
+        SELECT
+          q.TICKER, a.BUCKET_MINUTE, q.PRICE, q.VOLUME,
+          ROW_NUMBER() OVER (
+            PARTITION BY q.TICKER, a.BUCKET_MINUTE ORDER BY q.EVENT_TIME, q.SOURCE_ROW_ID
+          ) AS RN_FIRST,
+          ROW_NUMBER() OVER (
+            PARTITION BY q.TICKER, a.BUCKET_MINUTE ORDER BY q.EVENT_TIME DESC, q.SOURCE_ROW_ID DESC
+          ) AS RN_LAST
+        FROM SILVER.REALTIME_QUOTES_CLEAN q
+        JOIN affected a
+          ON a.TICKER = q.TICKER AND a.BUCKET_MINUTE = DATE_TRUNC('MINUTE', q.EVENT_TIME)
+        WHERE q.EVENT_TIME >= %(from_time)s AND q.EVENT_TIME < %(to_time)s
+      )
+      SELECT
+        d.TICKER_SK,
+        TO_NUMBER(TO_CHAR(CAST(m.BUCKET_MINUTE AS DATE), 'YYYYMMDD')) AS DATE_SK,
+        m.BUCKET_MINUTE,
+        MAX(CASE WHEN m.RN_FIRST = 1 THEN m.PRICE END) AS OPEN_PRICE,
+        MAX(m.PRICE) AS HIGH_PRICE,
+        MIN(m.PRICE) AS LOW_PRICE,
+        MAX(CASE WHEN m.RN_LAST = 1 THEN m.PRICE END) AS CLOSE_PRICE,
+        SUM(m.VOLUME) AS VOLUME,
+        SUM(m.PRICE * m.VOLUME) AS TURNOVER,
+        COUNT(*) AS SOURCE_ROWS
+      FROM minute_trades m
+      JOIN DW.DIM_TICKER d ON d.TICKER_CODE = m.TICKER AND d.IS_CURRENT = TRUE
+      GROUP BY d.TICKER_SK, m.BUCKET_MINUTE
+    ) s
+    ON f.TICKER_SK = s.TICKER_SK AND f.BUCKET_MINUTE = s.BUCKET_MINUTE
+    WHEN MATCHED THEN UPDATE SET
+      DATE_SK = s.DATE_SK, OPEN_PRICE = s.OPEN_PRICE, HIGH_PRICE = s.HIGH_PRICE, LOW_PRICE = s.LOW_PRICE,
+      CLOSE_PRICE = s.CLOSE_PRICE, VOLUME = s.VOLUME, TURNOVER = s.TURNOVER, SOURCE_ROWS = s.SOURCE_ROWS,
+      LOAD_TS = CURRENT_TIMESTAMP()
+    WHEN NOT MATCHED THEN INSERT (
+      TICKER_SK, DATE_SK, BUCKET_MINUTE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, CLOSE_PRICE, VOLUME, TURNOVER, SOURCE_ROWS
+    ) VALUES (
+      s.TICKER_SK, s.DATE_SK, s.BUCKET_MINUTE, s.OPEN_PRICE, s.HIGH_PRICE, s.LOW_PRICE, s.CLOSE_PRICE, s.VOLUME, s.TURNOVER, s.SOURCE_ROWS
+    )
+"""
+
+
+def sync_once(pg_cur, sf_cur, limit: int = BATCH_LIMIT) -> int:
+    """Load the next batch and return its row count. The caller commits or rolls back."""
+    after_row_id = read_cursor(pg_cur, sf_cur)
+    pg_cur.execute(SELECT_BATCH_SQL, (after_row_id, limit))
     rows = pg_cur.fetchall()
     if not rows:
-        return 0, 0, 0, wm
+        return 0
 
-    sf_cur.executemany(
-        """
-        INSERT INTO BRONZE.RAW_QUOTES (
-          EVENT_TIME, INGEST_TIME, TICKER, PRICE, VOLUME, CHANGE, PERCENT_CHANGE,
-          HIGH, LOW, OPEN_PRICE, CLOSE_PRICE, QUOTE_TIME, DATA_SOURCE
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        rows,
-    )
+    last_row_id = rows[-1][0]
+    event_times = [row[1] for row in rows]
+    batch = {
+        "after_row_id": after_row_id,
+        "last_row_id": last_row_id,
+        "from_time": min(event_times).replace(second=0, microsecond=0),
+        "to_time": max(event_times).replace(second=0, microsecond=0) + timedelta(minutes=1),
+    }
 
-    sf_cur.execute(
-        """
-        MERGE INTO SILVER.REALTIME_QUOTES_CLEAN t
-        USING (
-          SELECT
-            EVENT_TIME,
-            COALESCE(INGEST_TIME, CURRENT_TIMESTAMP()) AS INGEST_TIME,
-            UPPER(TICKER) AS TICKER,
-            PRICE, VOLUME, CHANGE, PERCENT_CHANGE, HIGH, LOW, OPEN_PRICE, CLOSE_PRICE,
-            COALESCE(DATA_SOURCE, 'vnstock') AS DATA_SOURCE,
-            SHA2(CONCAT_WS('|', UPPER(TICKER), TO_VARCHAR(EVENT_TIME), TO_VARCHAR(PRICE), TO_VARCHAR(VOLUME)), 256) AS RECORD_HASH
-          FROM BRONZE.RAW_QUOTES
-          WHERE EVENT_TIME > %s
-            AND TICKER IS NOT NULL
-            AND REGEXP_LIKE(TICKER, '^[A-Z]{2,5}$')
-            AND PRICE > 0
-            AND VOLUME >= 0
-          QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY UPPER(TICKER), EVENT_TIME
-            ORDER BY COALESCE(INGEST_TIME, CURRENT_TIMESTAMP()) DESC
-          ) = 1
-        ) s
-        ON t.TICKER = s.TICKER AND t.EVENT_TIME = s.EVENT_TIME
-        WHEN MATCHED THEN UPDATE SET
-          INGEST_TIME = s.INGEST_TIME, PRICE = s.PRICE, VOLUME = s.VOLUME, CHANGE = s.CHANGE,
-          PERCENT_CHANGE = s.PERCENT_CHANGE, HIGH = s.HIGH, LOW = s.LOW, OPEN_PRICE = s.OPEN_PRICE,
-          CLOSE_PRICE = s.CLOSE_PRICE, DATA_SOURCE = s.DATA_SOURCE, RECORD_HASH = s.RECORD_HASH
-        WHEN NOT MATCHED THEN INSERT (
-          EVENT_TIME, INGEST_TIME, TICKER, PRICE, VOLUME, CHANGE, PERCENT_CHANGE,
-          HIGH, LOW, OPEN_PRICE, CLOSE_PRICE, DATA_SOURCE, RECORD_HASH
-        ) VALUES (
-          s.EVENT_TIME, s.INGEST_TIME, s.TICKER, s.PRICE, s.VOLUME, s.CHANGE, s.PERCENT_CHANGE,
-          s.HIGH, s.LOW, s.OPEN_PRICE, s.CLOSE_PRICE, s.DATA_SOURCE, s.RECORD_HASH
-        )
-        """,
-        (wm,),
-    )
+    sf_cur.executemany(INSERT_BRONZE_SQL, rows)
+    sf_cur.execute(MERGE_SILVER_SQL, batch)
+    sf_cur.execute(MERGE_DIM_TICKER_SQL, batch)
+    sf_cur.execute(MERGE_FACT_SQL, batch)
+    write_cursor(sf_cur, last_row_id)
+    return len(rows)
 
-    sf_cur.execute(
-        """
-        MERGE INTO DW.DIM_TICKER d
-        USING (
-          SELECT DISTINCT TICKER
-          FROM SILVER.REALTIME_QUOTES_CLEAN
-          WHERE EVENT_TIME > %s
-        ) s
-        ON d.TICKER_CODE = s.TICKER AND d.IS_CURRENT = TRUE
-        WHEN NOT MATCHED THEN INSERT (TICKER_CODE, IS_ACTIVE, VALID_FROM, IS_CURRENT)
-        VALUES (s.TICKER, TRUE, CURRENT_TIMESTAMP(), TRUE)
-        """,
-        (wm,),
-    )
 
-    sf_cur.execute(
-        """
-        MERGE INTO DW.FACT_QUOTE_1M f
-        USING (
-          WITH base AS (
-            SELECT DATE_TRUNC('MINUTE', EVENT_TIME) AS BUCKET_MINUTE, TICKER,
-                   MIN(EVENT_TIME) AS MIN_ET, MAX(EVENT_TIME) AS MAX_ET,
-                   MAX(HIGH) AS HIGH_PRICE, MIN(LOW) AS LOW_PRICE,
-                   SUM(VOLUME) AS VOLUME, SUM(PRICE * VOLUME) AS TURNOVER,
-                   COUNT(*) AS SOURCE_ROWS
-            FROM SILVER.REALTIME_QUOTES_CLEAN
-            WHERE EVENT_TIME > %s
-            GROUP BY 1, 2
-          )
-          SELECT d.TICKER_SK,
-                 TO_NUMBER(TO_CHAR(CAST(b.BUCKET_MINUTE AS DATE), 'YYYYMMDD')) AS DATE_SK,
-                 b.BUCKET_MINUTE,
-                 o.PRICE AS OPEN_PRICE,
-                 b.HIGH_PRICE,
-                 b.LOW_PRICE,
-                 c.PRICE AS CLOSE_PRICE,
-                 b.VOLUME,
-                 b.TURNOVER,
-                 b.SOURCE_ROWS
-          FROM base b
-          JOIN SILVER.REALTIME_QUOTES_CLEAN o ON o.TICKER = b.TICKER AND o.EVENT_TIME = b.MIN_ET
-          JOIN SILVER.REALTIME_QUOTES_CLEAN c ON c.TICKER = b.TICKER AND c.EVENT_TIME = b.MAX_ET
-          JOIN DW.DIM_TICKER d ON d.TICKER_CODE = b.TICKER AND d.IS_CURRENT = TRUE
-        ) s
-        ON f.TICKER_SK = s.TICKER_SK AND f.BUCKET_MINUTE = s.BUCKET_MINUTE
-        WHEN MATCHED THEN UPDATE SET
-          DATE_SK = s.DATE_SK, OPEN_PRICE = s.OPEN_PRICE, HIGH_PRICE = s.HIGH_PRICE, LOW_PRICE = s.LOW_PRICE,
-          CLOSE_PRICE = s.CLOSE_PRICE, VOLUME = s.VOLUME, TURNOVER = s.TURNOVER, SOURCE_ROWS = s.SOURCE_ROWS,
-          LOAD_TS = CURRENT_TIMESTAMP()
-        WHEN NOT MATCHED THEN INSERT (
-          TICKER_SK, DATE_SK, BUCKET_MINUTE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, CLOSE_PRICE, VOLUME, TURNOVER, SOURCE_ROWS
-        ) VALUES (
-          s.TICKER_SK, s.DATE_SK, s.BUCKET_MINUTE, s.OPEN_PRICE, s.HIGH_PRICE, s.LOW_PRICE, s.CLOSE_PRICE, s.VOLUME, s.TURNOVER, s.SOURCE_ROWS
-        )
-        """,
-        (wm,),
-    )
-
-    new_wm = rows[-1][0]
-    set_watermark(sf_cur, new_wm)
-    return len(rows), len(rows), len(rows), new_wm
+def sync_all(pg, sf) -> int:
+    """Sync batch by batch until the source is drained, one transaction per batch."""
+    total = 0
+    with closing(pg.cursor()) as pg_cur, closing(sf.cursor()) as sf_cur:
+        while True:
+            try:
+                count = sync_once(pg_cur, sf_cur, BATCH_LIMIT)
+                sf.commit()
+            except Exception:
+                sf.rollback()
+                raise
+            total += count
+            if count < BATCH_LIMIT:
+                return total
 
 
 def run():
@@ -268,34 +303,16 @@ def run():
     setup_checked = False
     while True:
         try:
-            pg = get_pg_conn()
-            sf = get_sf_conn()
-            pg_cur = pg.cursor()
-            sf_cur = sf.cursor()
-            if not setup_checked:
-                try:
-                    ensure_snowflake_setup(sf_cur)
-                except ProgrammingError as exc:
-                    if "Insufficient privileges" in str(exc):
-                        logger.warning("Skipping Snowflake setup step due to limited role privileges")
-                    else:
-                        raise
-                setup_checked = True
-            bronze_rows, silver_rows, fact_rows, wm = sync_once(pg_cur, sf_cur)
-            sf.commit()
-            logger.info(
-                "Snowflake sync completed: bronze=%s silver=%s fact=%s watermark=%s",
-                bronze_rows,
-                silver_rows,
-                fact_rows,
-                wm,
-            )
-            pg_cur.close()
-            sf_cur.close()
-            pg.close()
-            sf.close()
+            with closing(get_pg_conn()) as pg, closing(get_sf_conn()) as sf:
+                pg.autocommit = True  # read only; do not hold a snapshot between batches
+                if not setup_checked:
+                    with closing(sf.cursor()) as cur:
+                        ensure_snowflake_setup(cur)
+                    sf.commit()
+                    setup_checked = True
+                logger.info("Snowflake sync completed: %s trades", sync_all(pg, sf))
         except Exception as e:
-            logger.exception("Snowflake sync failed: %s", e)
+            logger.exception("Snowflake sync failed, the next run retries the same rows: %s", e)
         time.sleep(SYNC_INTERVAL_SECONDS)
 
 

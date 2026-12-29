@@ -5,16 +5,12 @@ Real-time processing of Kafka stock data using Spark Structured Streaming
 """
 
 import os
-import sys
-import time
 import logging
-from datetime import datetime
-from typing import Dict, Any
 
+import psycopg2
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import *
 from pyspark.sql.types import *
-from pyspark.sql.streaming import StreamingQuery
 
 # Configure logging
 logging.basicConfig(
@@ -22,6 +18,30 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+STAGING_TABLE = "public.realtime_quotes_staging"
+QUOTE_COLUMNS = [
+    "ticker", "time", "trade_id", "price", "volume", "change", "percent_change",
+    "high", "low", "open_price", "close_price", "quote_time", "ingest_time", "data_source",
+]
+
+# The advisory lock lets one batch commit at a time, so row_id grows in commit order.
+# snowflake-sync relies on that: once it has read row N, no row below N can appear later.
+LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('public.realtime_quotes'))"
+UPSERT_SQL = f"""
+    INSERT INTO public.realtime_quotes ({", ".join(QUOTE_COLUMNS)})
+    SELECT {", ".join(QUOTE_COLUMNS)} FROM {STAGING_TABLE}
+    ORDER BY time, ticker, trade_id
+    ON CONFLICT (ticker, time, trade_id) DO NOTHING
+"""
+
+
+def upsert_staged_batch(conn) -> int:
+    """Copy the staged batch to realtime_quotes in one transaction; return the new rows."""
+    with conn, conn.cursor() as cur:
+        cur.execute(LOCK_SQL)
+        cur.execute(UPSERT_SQL)
+        return cur.rowcount
 
 class VietnamStockSparkConsumer:
     """Spark Structured Streaming Consumer for Vietnam Stock Data"""
@@ -44,6 +64,8 @@ class VietnamStockSparkConsumer:
             "password": os.getenv("POSTGRES_PASSWORD", ""),
             "driver": "org.postgresql.Driver"
         }
+        # psycopg2 takes the same URL without the "jdbc:" prefix.
+        self.postgres_dsn = self.postgres_config["url"].replace("jdbc:", "", 1)
         
         self._init_spark_session()
     
@@ -75,6 +97,8 @@ class VietnamStockSparkConsumer:
         """Define schema for stock data"""
         return StructType([
             StructField("ticker", StringType(), True),
+            StructField("trade_time", StringType(), True),  # Match time, ISO 8601 with offset
+            StructField("trade_id", StringType(), True),
             StructField("price", DoubleType(), True),
             StructField("volume", LongType(), True),
             StructField("change", DoubleType(), True),
@@ -83,7 +107,7 @@ class VietnamStockSparkConsumer:
             StructField("low", DoubleType(), True),
             StructField("open_price", DoubleType(), True),
             StructField("close_price", DoubleType(), True),
-            StructField("quote_time", StringType(), True),  # Will be converted to time format
+            StructField("quote_time", StringType(), True),
             StructField("ingest_time", StringType(), True),  # Will be converted to timestamp
             StructField("data_source", StringType(), True)
         ])
@@ -113,103 +137,79 @@ class VietnamStockSparkConsumer:
             logger.error(f"Failed to read Kafka stream: {e}")
             raise
     
-    def _clean_and_validate_data(self, df):
-        """Clean and validate stock data"""
-        try:
-            # Data cleaning transformations
-            cleaned_df = df.select(
-                # Basic fields - ensure they exist and are valid
-                col("ticker").alias("ticker"),
-                col("price").alias("price"),
-                col("volume").alias("volume"),
-                col("change").alias("change"),
-                col("percent_change").alias("percent_change"),
-                col("high").alias("high"),
-                col("low").alias("low"),
-                col("open_price").alias("open_price"),
-                col("close_price").alias("close_price"),
-                
-                # Convert quote_time from string to proper time format
-                when(col("quote_time").isNull() | (col("quote_time") == ""), 
-                     date_format(current_timestamp(), "HH:mm:ss"))
-                .otherwise(col("quote_time"))
-                .alias("quote_time"),
-                
-                # Convert ingest_time to proper timestamp
-                when(col("ingest_time").isNull() | (col("ingest_time") == ""),
-                     current_timestamp())
-                .otherwise(to_timestamp(col("ingest_time"), "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX"))
-                .alias("ingest_time"),
-                
-                # Data source validation
-                when(col("data_source").isNull() | (col("data_source") == ""),
-                     lit("VNStock Real Data"))
-                .otherwise(col("data_source"))
-                .alias("data_source")
-            ).filter(
-                # Filter out invalid records
-                col("ticker").isNotNull() &
-                # Ticker must be 2-5 uppercase letters (exclude series/warrants like MSN02, VSH17, etc.)
-                col("ticker").rlike('^[A-Z]{2,5}$') &
-                col("price").isNotNull() &
-                (col("price") > 0) &
-                col("volume").isNotNull() &
-                (col("volume") >= 0)
-            )
-            
-            logger.info("Data cleaning and validation completed")
-            return cleaned_df
-            
-        except Exception as e:
-            logger.error(f"Failed to clean and validate data: {e}")
-            # Return original dataframe if cleaning fails
-            return df
-    
-    def write_to_postgres(self, df, epoch_id):
-        """Write batch data to PostgreSQL with proper data type handling"""
-        try:
-            # Debug: Print DataFrame schema
-            logger.info(f"DataFrame schema for batch {epoch_id}: {df.schema}")
-            
-            # Prepare data for PostgreSQL with correct types and column mapping
-            # Map ingest_time to 'time' column (primary timestamp in DB)
-            prepared_df = df.select(
-                col("ticker"),
-                col("price"),
-                col("volume"),
-                col("change"),
-                col("percent_change"),
-                col("high"),
-                col("low"),
-                col("open_price"),
-                col("close_price"),
-                # Map ingest_time to 'time' column (primary timestamp in DB)
-                col("ingest_time").alias("time"),
-                col("quote_time").cast("string"),
-                col("data_source")
-            )
-            
-            # Coalesce partitions to reduce JDBC connection fan-out
-            to_write = prepared_df.coalesce(int(os.getenv("JDBC_WRITE_PARTITIONS", "8")))
+    @staticmethod
+    def _clean_and_validate_data(df):
+        """
+        Cast the timestamps and drop records that break a rule.
 
-            # Write to PostgreSQL in batch
-            to_write.write \
+        A failure here must stop the query: writing unvalidated rows instead would
+        only move the error to the database.
+        """
+        return df.select(
+            col("ticker"),
+            to_timestamp(col("trade_time")).alias("time"),
+            col("trade_id"),
+            col("price"),
+            col("volume"),
+            col("change"),
+            col("percent_change"),
+            col("high"),
+            col("low"),
+            col("open_price"),
+            col("close_price"),
+            col("quote_time"),
+            coalesce(to_timestamp(col("ingest_time")), current_timestamp()).alias("ingest_time"),
+            when(col("data_source").isNull() | (col("data_source") == ""), lit("VNStock Real Data"))
+            .otherwise(col("data_source"))
+            .alias("data_source"),
+        ).filter(
+            # Ticker must be 2-5 uppercase letters (exclude series/warrants like MSN02, VSH17, etc.)
+            col("ticker").rlike("^[A-Z]{2,5}$")
+            & col("time").isNotNull()
+            & (length(col("trade_id")) > 0)
+            & (col("price") > 0)
+            & (col("volume") >= 0)
+        )
+
+    def write_to_postgres(self, df, epoch_id):
+        """
+        Write one micro-batch to TimescaleDB, safely repeatable.
+
+        Spark saves the batch offsets only when this method returns, so an error must
+        reach Spark: the query stops, the container restarts and the same batch
+        runs again. The repeat is harmless because the batch goes to a staging table
+        (truncated first) and rows already loaded are skipped by the primary key.
+        """
+        try:
+            # Coalesce partitions to reduce JDBC connection fan-out
+            df.select(*QUOTE_COLUMNS) \
+                .coalesce(int(os.getenv("JDBC_WRITE_PARTITIONS", "8"))) \
+                .write \
                 .format("jdbc") \
                 .option("url", self.postgres_config["url"]) \
-                .option("dbtable", "realtime_quotes") \
+                .option("dbtable", STAGING_TABLE) \
                 .option("user", self.postgres_config["user"]) \
                 .option("password", self.postgres_config["password"]) \
                 .option("driver", self.postgres_config["driver"]) \
                 .option("batchsize", os.getenv("JDBC_BATCH_SIZE", "10000")) \
-                .mode("append") \
+                .option("truncate", "true") \
+                .mode("overwrite") \
                 .save()
-            
-            count = prepared_df.count()
-            logger.info(f"Batch {epoch_id}: Inserted {count} cleaned records to PostgreSQL")
-            
-        except Exception as e:
-            logger.error(f"Failed to write batch {epoch_id} to PostgreSQL: {e}")
-    
+
+            conn = psycopg2.connect(
+                self.postgres_dsn,
+                user=self.postgres_config["user"],
+                password=self.postgres_config["password"],
+            )
+            try:
+                inserted = upsert_staged_batch(conn)
+            finally:
+                conn.close()
+            logger.info(f"Batch {epoch_id}: inserted {inserted} new trades")
+        except Exception:
+            logger.exception(f"Failed to write batch {epoch_id} to PostgreSQL")
+            raise
+
     def start_streaming(self):
         """Start Spark Structured Streaming"""
         try:

@@ -20,7 +20,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy producer files
-COPY kafka_producers/real_data_producer.py .
+COPY kafka_producers/real_data_producer.py kafka_producers/trade_events.py ./
 COPY kafka_producers/__init__.py ./kafka_producers/
 
 # Health check (process exists)

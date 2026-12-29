@@ -775,8 +775,13 @@ class SSIStyleDashboard:
         if self.dashboard_data_source == "legacy":
             query = """
                 WITH latest AS (
-                    SELECT *,
-                           ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY time DESC) AS rn
+                    SELECT ticker, time, price, volume,
+                           COALESCE(change, 0) AS change, COALESCE(percent_change, 0) AS percent_change,
+                           MAX(price) OVER (PARTITION BY ticker) AS high,
+                           MIN(price) OVER (PARTITION BY ticker) AS low,
+                           FIRST_VALUE(price) OVER (PARTITION BY ticker ORDER BY time, row_id) AS open_price,
+                           price AS close_price,
+                           ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY time DESC, row_id DESC) AS rn
                     FROM realtime_quotes
                     WHERE time >= NOW() - INTERVAL '1 hour'
                 )
@@ -1072,10 +1077,10 @@ class SSIStyleDashboard:
             query = """
                 SELECT
                     DATE_TRUNC('minute', time) as date,
-                    MIN(open_price) as open,
-                    MAX(high) as high,
-                    MIN(low) as low,
-                    MAX(close_price) as close,
+                    (ARRAY_AGG(price ORDER BY time, row_id))[1] as open,
+                    MAX(price) as high,
+                    MIN(price) as low,
+                    (ARRAY_AGG(price ORDER BY time DESC, row_id DESC))[1] as close,
                     SUM(volume) as volume
                 FROM realtime_quotes
                 WHERE ticker = %s
@@ -1661,8 +1666,19 @@ class SSIStyleDashboard:
                     )
                 elif self.dashboard_data_source == "legacy":
                     current_quote = self.execute_query(
-                        "SELECT ticker, price, change, percent_change, volume, high, low, time FROM realtime_quotes WHERE ticker = %s ORDER BY time DESC LIMIT 1",
-                        (selected_ticker,)
+                        """
+                        SELECT ticker, price, COALESCE(change, 0) AS change,
+                               COALESCE(percent_change, 0) AS percent_change, volume,
+                               MAX(price) OVER () AS high, MIN(price) OVER () AS low, time
+                        FROM realtime_quotes
+                        WHERE ticker = %s
+                          AND time >= (SELECT DATE_TRUNC('day', MAX(time) AT TIME ZONE 'Asia/Ho_Chi_Minh')
+                                              AT TIME ZONE 'Asia/Ho_Chi_Minh'
+                                       FROM realtime_quotes WHERE ticker = %s)
+                        ORDER BY time DESC, row_id DESC
+                        LIMIT 1
+                        """,
+                        (selected_ticker, selected_ticker)
                     )
                 else:
                     current_quote = self.execute_query(
