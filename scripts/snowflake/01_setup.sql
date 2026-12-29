@@ -1,5 +1,6 @@
--- Snowflake setup for free-trial environment
--- Run in Snowflake worksheet with ACCOUNTADMIN or a role with equivalent grants.
+-- One-time setup. Run it in a Snowflake worksheet with ACCOUNTADMIN or a role with equivalent grants.
+-- The Bronze loader and dbt then both connect with STOCK_DWH_ROLE, so each can read the
+-- tables the other one created.
 
 CREATE WAREHOUSE IF NOT EXISTS STOCK_WH
   WITH WAREHOUSE_SIZE = 'XSMALL'
@@ -23,3 +24,6 @@ CREATE SCHEMA IF NOT EXISTS DW;
 GRANT USAGE ON ALL SCHEMAS IN DATABASE STOCK_DWH TO ROLE STOCK_DWH_ROLE;
 GRANT CREATE TABLE, CREATE VIEW
   ON ALL SCHEMAS IN DATABASE STOCK_DWH TO ROLE STOCK_DWH_ROLE;
+
+-- Replace <user> with the value of SNOWFLAKE_USER, then run:
+-- GRANT ROLE STOCK_DWH_ROLE TO USER <user>;

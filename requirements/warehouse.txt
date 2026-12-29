@@ -1,0 +1,6 @@
+# Bronze loader and dbt (Python 3.11). The Airflow image installs them in their own environment,
+# apart from the packages Airflow pins.
+dbt-core==1.12.8
+dbt-snowflake==1.12.6
+snowflake-connector-python==5.4.0
+psycopg2-binary==2.9.7

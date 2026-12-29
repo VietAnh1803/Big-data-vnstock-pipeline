@@ -1,10 +1,6 @@
--- BI-friendly enriched views built on top of DW fact tables
-USE WAREHOUSE STOCK_WH;
-USE DATABASE STOCK_DWH;
+-- Fact with ticker codes and the change against the previous minute, for the dashboard.
+{{ config(materialized='view') }}
 
-CREATE SCHEMA IF NOT EXISTS DW;
-
-CREATE OR REPLACE VIEW DW.VW_FACT_QUOTE_1M_ENRICHED AS
 WITH base AS (
   SELECT
     f.TICKER_SK,
@@ -21,8 +17,8 @@ WITH base AS (
       PARTITION BY f.TICKER_SK
       ORDER BY f.BUCKET_MINUTE
     ) AS PREV_CLOSE
-  FROM DW.FACT_QUOTE_1M f
-  JOIN DW.DIM_TICKER d
+  FROM {{ ref('fact_quote_1m') }} f
+  JOIN {{ ref('dim_ticker') }} d
     ON d.TICKER_SK = f.TICKER_SK
    AND d.IS_CURRENT = TRUE
 )
@@ -43,4 +39,4 @@ SELECT
     WHEN COALESCE(PREV_CLOSE, OPEN_PRICE, 0) = 0 THEN 0
     ELSE ((CLOSE_PRICE - COALESCE(PREV_CLOSE, OPEN_PRICE, CLOSE_PRICE)) / COALESCE(PREV_CLOSE, OPEN_PRICE, CLOSE_PRICE)) * 100
   END AS PCT_CHANGE
-FROM base;
+FROM base

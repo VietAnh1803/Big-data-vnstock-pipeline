@@ -1,10 +1,11 @@
 # Test dependencies. vnstock is left out on purpose: the tests use hand-made pages.
+# Airflow is not here either; its test runs in its own CI job (see README.md).
+-r requirements/warehouse.txt
 pytest==8.4.2
-fakesnow==0.15.1
-pyarrow==19.0.1  # newer versions need numpy 2
+fakesnow[server]==0.15.1
+pyarrow==24.0.0  # 23 and older cannot read time zones on Windows, 27 needs numpy 2
 pandas==2.0.3
 numpy==1.24.3
 pytz==2023.3
 kafka-python==2.0.2
-psycopg2-binary==2.9.7
 pyspark==3.5.0

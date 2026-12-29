@@ -159,3 +159,8 @@ prod/
 # Sensitive Docs (avoid committing secrets)
 ACCOUNTS_PASSWORDS.md
 SECURITY_CONFIGURATION.md
+# dbt
+warehouse/dbt_packages/
+warehouse/target/
+warehouse/logs/
+warehouse/.user.yml
