@@ -6,7 +6,7 @@ Pipeline gần real-time cho lệnh khớp chứng khoán Việt Nam: Kafka → 
 
 Dự án bắt đầu là bài tập lớn môn Big Data của một nhóm ba người. Đây là bản prototype chạy trên một máy bằng Docker Compose, không phải hệ thống production.
 
-> **Trạng thái (12/2026): chưa lấy được dữ liệu live.** Producer dùng `vnstock` 3.x. Gói này không còn trên PyPI, và theo [thông báo của tác giả](https://github.com/thinh-vu/vnstock), các bản trước thế hệ 6 ngừng hoạt động từ 10/11/2026. Vì `requirements.txt` vẫn khai báo `vnstock`, image của producer, Spark consumer và dashboard hiện không build được. Logic từ producer tới bảng fact được kiểm chứng bằng test tự động với dữ liệu mẫu, xem [Kiểm thử](#kiểm-thử).
+> **Trạng thái (12/2026): chưa chạy với dữ liệu live.** Producer dùng [DNSE Lightspeed API](https://developers.dnse.com.vn), thay cho `vnstock` 3.x đã ngừng hoạt động. API này cần tài khoản chứng khoán, nên luồng từ producer tới dashboard mới được kiểm chứng với một API giả lập và số liệu tự tạo. Bạn có thể [chạy thử bản demo đó](#chạy-thử-bản-demo) mà không cần tài khoản nào.
 
 ## Kiến trúc
 
@@ -14,7 +14,7 @@ Dự án bắt đầu là bài tập lớn môn Big Data của một nhóm ba ng
 
 | Bước | Thành phần | Việc làm |
 |------|------------|----------|
-| 1 | `kafka_producers/` | Gọi API theo vòng xoay mã, tách mỗi trang kết quả thành từng lệnh khớp, gửi vào topic `realtime_quotes` |
+| 1 | `kafka_producers/` | Gọi DNSE API theo vòng xoay mã, đổi mỗi lệnh khớp thành một message, gửi vào topic `realtime_quotes` |
 | 2 | `consumers/spark_structured_streaming_consumer.py` | Đọc micro-batch 15 giây, kiểm tra dữ liệu, ghi vào TimescaleDB |
 | 3 | TimescaleDB | Hypertable `public.realtime_quotes`, mỗi dòng là một lệnh khớp |
 | 4 | `dags/vnstock_warehouse.py` | DAG Airflow, chạy 5 phút một lần trong giờ giao dịch, gồm bước 5 đến 7 |
@@ -27,19 +27,19 @@ Trong hình, ô "Snowflake Sync" là DAG Airflow ở bước 4.
 
 ### Tần suất lấy dữ liệu
 
-Danh sách mã có 210 mã, nhưng giới hạn request của API không cho phép lấy hết mỗi vòng. Mặc định producer chỉ xoay vòng **30 mã** với **20 request/phút**, tức 3 mã mỗi 10 giây và mỗi mã được hỏi lại sau khoảng 100 giây.
+Danh sách có 210 mã. Mặc định producer xoay vòng **30 mã** với tối đa **100 mã mỗi phút**, tức 16 mã mỗi 10 giây, và mỗi mã được hỏi lại sau khoảng 20 giây. DNSE cho 10.000 request/giờ và 100.000 request/ngày với API này.
 
-Mỗi lần gọi lấy 100 lệnh khớp gần nhất của mã. Nếu giữa hai lần gọi có nhiều hơn 100 lệnh, một số lệnh bị sót và producer ghi cảnh báo vào log. Khi đó cần tăng `VNSTOCK_INTRADAY_PAGE_SIZE` hoặc giảm số mã.
+Mỗi lần gọi lấy mọi lệnh khớp kể từ lệnh cuối cùng đã gửi, lùi thêm 60 giây để bắt các lệnh nguồn trả về trễ. Lần gọi đầu ngày, hoặc sau khi khởi động lại, đọc lại cả phiên từ đầu; consumer bỏ qua những lệnh đã có. DNSE gửi kèm khối lượng lũy kế, nên producer biết và ghi cảnh báo khi có khối lượng không thuộc lệnh nào đã nhận.
 
 ## Mô hình dữ liệu
 
 **Một message là một lệnh khớp**, định danh bằng `(ticker, time, trade_id)`:
 
-- `time` là giờ khớp lệnh do nguồn trả về, không phải giờ gọi API.
-- `volume` là khối lượng của riêng lệnh đó, không phải lũy kế trong ngày. Cộng `volume` chỉ đúng khi mỗi lệnh được đếm một lần, nên khóa ở trên được giữ xuyên suốt các tầng.
-- `trade_id` lấy từ nguồn. Nguồn KBS tạo id từ giờ, giá và khối lượng, nên hai lệnh giống hệt nhau trong cùng một giây được đánh số thêm (`#1`, `#2`).
-- `high`, `low`, `open_price`, `close_price` là số liệu của phiên. Chúng để `NULL` nếu nguồn không gửi, và pipeline không tự ước lượng.
-- `change` lấy từ nguồn. Nếu nguồn không có, đó là chênh lệch với lệnh khớp liền trước, hoặc `NULL` khi không có lệnh trước.
+- `time` là giờ khớp lệnh do nguồn trả về, theo giờ Việt Nam và chính xác tới mili giây, không phải giờ gọi API.
+- `volume` là khối lượng của riêng lệnh đó, tính bằng cổ phiếu, không phải lũy kế trong ngày. Cộng `volume` chỉ đúng khi mỗi lệnh được đếm một lần, nên khóa ở trên được giữ xuyên suốt các tầng. DNSE gửi khối lượng theo đơn vị 10 cổ phiếu. Tài liệu của họ không ghi điều này; hệ số 10 suy ra từ hai ví dụ trong tài liệu, trong đó khối lượng × giá chỉ khớp với tổng giá trị khi nhân 10.
+- `trade_id` là khối lượng lũy kế trong ngày ngay sau lệnh đó. DNSE không gửi mã lệnh, nhưng mỗi lệnh đều làm số lũy kế tăng, nên hai lệnh giống hệt nhau trong cùng một mili giây vẫn có khóa khác nhau. Số được thêm 0 ở đầu để sắp xếp theo chữ cũng ra đúng thứ tự khớp.
+- `high`, `low`, `open_price` là số liệu của phiên do nguồn gửi. `close_price` để `NULL` vì nguồn không gửi. Pipeline không tự ước lượng.
+- `change` là chênh lệch với lệnh khớp liền trước, hoặc `NULL` khi không có lệnh trước.
 
 ```sql
 CREATE TABLE public.realtime_quotes (
@@ -69,6 +69,7 @@ Trên Snowflake:
 
 ## Cách pipeline giữ dữ liệu đúng
 
+- **Gọi API lỗi:** một trang lỗi thì cả lần gọi bị bỏ, không gửi dữ liệu thiếu. Lần gọi sau bắt đầu lại từ lệnh cuối cùng đã gửi.
 - **Gửi Kafka lỗi:** producer chỉ đánh dấu một lệnh là đã gửi khi broker xác nhận. Nếu lỗi, lần gọi sau gửi lại.
 - **Ghi database lỗi:** `write_to_postgres` ném lỗi ra ngoài để Spark không lưu offset. Container khởi động lại và chạy lại đúng batch đó. Batch được ghi vào bảng staging rồi `INSERT ... ON CONFLICT DO NOTHING` trong một transaction, nên chạy lại không tạo dòng trùng.
 - **Không sót dòng khi đồng bộ:** con trỏ là `row_id`, không phải timestamp. `row_id` không trùng nhau nên `LIMIT` không cắt giữa các dòng cùng giờ. Một advisory lock buộc các batch commit lần lượt, nên lệnh đến trễ luôn có `row_id` lớn hơn những dòng đã đồng bộ.
@@ -133,6 +134,33 @@ docker compose exec -w /opt/pipeline/warehouse airflow /opt/warehouse/bin/dbt sh
 docker compose down -v
 ```
 
+## Chạy thử bản demo
+
+Chỉ cần Docker Compose 2.24 trở lên và khoảng 2 GB RAM. Không cần tài khoản, khóa API hay file `.env`, và chạy được vào bất kỳ giờ nào.
+
+```bash
+docker compose -f docker-compose.streaming-demo.yml up -d --build
+```
+
+Mở http://localhost:8501 sau khoảng một phút kể từ khi các container đã chạy. Compose sẽ cảnh báo các biến `SNOWFLAKE_*` chưa đặt; bản demo không dùng Snowflake nên bỏ qua được.
+
+Đây là producer, Kafka, Spark, TimescaleDB và dashboard thật của dự án. Chỉ có DNSE được thay bằng `demo/fake_dnse.py`, một máy chủ nhỏ kiểm tra chữ ký, phân trang và trả về đúng cấu trúc trong tài liệu của DNSE. Mười mã `DEMOA` đến `DEMOJ` không có thật, giá và khối lượng là số ngẫu nhiên, và mọi dòng được ghi `data_source = 'DEMO'`.
+
+Thử làm hỏng pipeline rồi kiểm tra có mất hay trùng lệnh nào không:
+
+```bash
+docker compose -f docker-compose.streaming-demo.yml restart -t 0 real-data-producer spark-consumer
+docker compose -f docker-compose.streaming-demo.yml exec timescaledb psql -U stock_app -d stock_db -c "SELECT ticker, count(*) AS trades, sum(volume) AS shares, max(trade_id)::bigint AS running_total FROM realtime_quotes WHERE time >= date_trunc('day', now(), 'Asia/Ho_Chi_Minh') GROUP BY ticker ORDER BY ticker"
+```
+
+`running_total` là khối lượng lũy kế trong ngày do nguồn gửi. Nếu mỗi lệnh được đếm đúng một lần, `shares` phải bằng `running_total` ở mọi mã.
+
+Dọn dẹp:
+
+```bash
+docker compose -f docker-compose.streaming-demo.yml down -v
+```
+
 ## Kiểm thử
 
 Cần Python 3.11 và Java 17.
@@ -144,13 +172,17 @@ pytest
 
 Nếu máy đã cài sẵn Spark, hãy bỏ biến `SPARK_HOME` khi chạy test để dùng đúng PySpark 3.5. Trên Windows, đặt thêm `PYSPARK_PYTHON` bằng đường dẫn tới `python.exe` của môi trường ảo.
 
-Test không cần tài khoản Snowflake. Loader và dbt (adapter `dbt-snowflake`) kết nối tới [fakesnow](https://github.com/tekumara/fakesnow), một server giả lập Snowflake dùng DuckDB, bằng đúng cấu hình dùng cho tài khoản thật. Vì vậy SQL chạy trong test chính là SQL Snowflake của dự án, không phải một bản viết lại cho DuckDB.
+Test không cần tài khoản DNSE: client gọi một máy chủ giả lập (`demo/fake_dnse.py`) có kiểm tra chữ ký và phân trang. Dữ liệu trong test là tự đặt theo cấu trúc trong tài liệu, vì điều khoản của DNSE không cho đưa dữ liệu của họ cho bên thứ ba.
+
+Test cũng không cần tài khoản Snowflake. Loader và dbt (adapter `dbt-snowflake`) kết nối tới [fakesnow](https://github.com/tekumara/fakesnow), một server giả lập Snowflake dùng DuckDB, bằng đúng cấu hình dùng cho tài khoản thật. Vì vậy SQL chạy trong test chính là SQL Snowflake của dự án, không phải một bản viết lại cho DuckDB.
 
 | File | Kiểm tra |
 |------|----------|
 | `tests/test_snowflake_sync.py` | Loader: dòng cùng timestamp, lệnh đến trễ, lô bị lỗi, backfill |
 | `tests/test_dbt_models.py` | dbt: phút chia qua hai lần nạp, lệnh đến trễ, dòng không hợp lệ, backfill, freshness |
+| `tests/test_dnse_client.py` | Gọi DNSE API: chữ ký, phân trang, lỗi giữa chừng |
 | `tests/test_spark_consumer.py`, `tests/test_producer.py`, `tests/test_trade_events.py` | Từ producer tới TimescaleDB |
+| `tests/test_dashboard_queries.py` | Số liệu trên dashboard: khối lượng cả phiên, tăng/giảm, mã không giao dịch hôm nay |
 | `airflow_tests/` | DAG: import, thứ tự task, retry, giờ kiểm tra freshness |
 
 Để chạy thêm các test cần TimescaleDB thật:
@@ -178,17 +210,25 @@ Bản giả lập không thay được tài khoản thật ở những điểm s
 4. **Chi phí và tốc độ:** số credit khi chạy 5 phút một lần, tác dụng của cluster key, và lượng dữ liệu mỗi lần quét. Data test hiện quét toàn bộ bảng.
 5. **Dashboard** đọc các bảng do dbt tạo.
 
-Ngoài ra còn hai phần chưa kiểm chứng: dữ liệu live từ `vnstock`, và cả hệ thống chạy cùng lúc bằng Docker Compose.
+### Cần khóa DNSE thật để kiểm chứng
+
+Chưa có lệnh khớp nào từ thị trường thật đi qua pipeline. Khi có khóa cần kiểm tra lại hai điều suy ra từ tài liệu: khối lượng tính theo 10 cổ phiếu, và số lũy kế tăng sau từng lệnh trên bảng lô chẵn.
+
+Phần luồng và phần warehouse đã chạy riêng bằng Docker Compose, chưa chạy cùng lúc.
 
 ## Chạy bằng Docker Compose
 
-Cần Docker Compose v2 và khoảng 9 GB RAM, trong đó Airflow dùng hơn 1 GB. Đọc phần [trạng thái](#vietnam-stock-pipeline) ở đầu trang trước: hiện cần xử lý `vnstock` thì các image mới build được.
+Cần Docker Compose v2, khoảng 9 GB RAM (Airflow dùng hơn 1 GB) và 10 GB ổ đĩa cho các image.
+
+Cần thêm tài khoản chứng khoán DNSE để [đăng ký Lightspeed API](https://developers.dnse.com.vn/docs/guide/intro/register_guide/) và nhận API Key, API Secret. Trước khi dùng, hãy đọc [điều khoản](https://hdsd.dnse.com.vn/die-u-khoa-n-di-ch-vu-dnse/dieu-khoan-san-pham-dich-vu/dieu-khoan-san-pham-lightspeed-api): dữ liệu chỉ phục vụ việc giao dịch chứng khoán của chính bạn và không được đưa cho bên thứ ba, kể cả khi đã xử lý. Khóa này cũng đọc được thông tin tài khoản của bạn. Producer chỉ gọi đúng một API đọc lệnh khớp, `GET /price/{mã}/trades`.
 
 Tạo file `.env` ở thư mục gốc. File này đã nằm trong `.gitignore`.
 
 ```bash
 POSTGRES_PASSWORD=<mật khẩu>
 KAFKA_UI_PASSWORD=<mật khẩu>
+DNSE_API_KEY=<API Key>
+DNSE_API_SECRET=<API Secret>
 
 # Chỉ cần khi dùng Snowflake
 SNOWFLAKE_ACCOUNT=<org-account>
@@ -206,6 +246,12 @@ docker compose -f docker-compose-timescaledb.yml up -d
 ./scripts/health/check_freshness.sh            # độ trễ của dữ liệu trong TimescaleDB
 ```
 
+Nếu không dùng Snowflake, đặt `DASHBOARD_DATA_SOURCE=legacy` trong `.env` rồi chỉ chạy các service cần thiết:
+
+```bash
+docker compose -f docker-compose-timescaledb.yml up -d real-data-producer spark-consumer dashboard
+```
+
 Nếu dùng Snowflake: chạy `scripts/snowflake/01_setup.sql` một lần bằng quyền quản trị (xem [DOCS/SNOWFLAKE_DWH.md](DOCS/SNOWFLAKE_DWH.md)), rồi bật DAG `vnstock_warehouse` trong Airflow. DAG tắt theo mặc định.
 
 | Dịch vụ | Địa chỉ | Đăng nhập |
@@ -221,19 +267,18 @@ Nếu dùng Snowflake: chạy `scripts/snowflake/01_setup.sql` một lần bằn
 
 Trừ dashboard, các cổng chỉ mở trên `127.0.0.1`.
 
-**Nâng cấp từ bản cũ:** mỗi dòng cũ là một lần gọi API, không phải một lệnh khớp, nên không chuyển đổi được sang schema mới. Hãy dùng volume TimescaleDB mới và tạo lại các bảng Snowflake (xem DOCS/SNOWFLAKE_DWH.md).
+**Nâng cấp từ bản cũ:** dữ liệu lấy qua `vnstock` dùng cách đánh `trade_id` khác, và ở các bản đầu mỗi dòng còn là một lần gọi API, nên không ghép được với dữ liệu mới. Hãy dùng volume TimescaleDB mới và tạo lại các bảng Snowflake (xem DOCS/SNOWFLAKE_DWH.md).
 
 ## Cấu hình
 
 | Biến | Mặc định | Ý nghĩa |
 |------|----------|---------|
 | `COLLECTION_INTERVAL` | 10 | Số giây giữa hai vòng gọi API |
-| `VNSTOCK_MAX_REQUESTS_PER_MINUTE` | 20 | Giới hạn request |
-| `VNSTOCK_MAX_TICKERS_IN_ROTATION` | 30 | Số mã trong vòng xoay |
-| `VNSTOCK_INTRADAY_PAGE_SIZE` | 100 | Số lệnh khớp lấy mỗi lần gọi |
-| `VNSTOCK_USE_LARGECAP_FIRST` | true | Ưu tiên mã vốn hóa lớn |
-| `VNSTOCK_SOURCE` | KBS | Nguồn dữ liệu của vnstock |
-| `VNSTOCK_API_KEY` | trống | Tùy chọn |
+| `DNSE_API_KEY`, `DNSE_API_SECRET` | trống | Khóa DNSE Lightspeed API. Thiếu khóa thì producer báo lỗi và không chạy |
+| `DNSE_BASE_URL` | `https://openapi.dnse.com.vn` | Với địa chỉ khác, dữ liệu được ghi là `DEMO` |
+| `MAX_REQUESTS_PER_MINUTE` | 100 | Số mã được hỏi mỗi phút. Mã có nhiều trang lệnh tốn thêm request |
+| `MAX_TICKERS_IN_ROTATION` | 30 | Số mã trong vòng xoay |
+| `USE_LARGECAP_FIRST` | true | Ưu tiên mã vốn hóa lớn |
 | `SNOWFLAKE_SYNC_BATCH_LIMIT` | 5000 | Số dòng mỗi transaction khi nạp Bronze. Loader lặp tới khi hết dòng mới |
 | `SNOWFLAKE_BOOTSTRAP_LOOKBACK_HOURS` | 6 | Lần chạy đầu lấy lại bao nhiêu giờ |
 | `VN_MARKET_HOLIDAYS` | trống | Ngày nghỉ của thị trường, dạng `YYYY-MM-DD`, cách nhau bằng dấu phẩy. Airflow bỏ qua kiểm tra freshness trong những ngày này |
@@ -245,7 +290,8 @@ Thông số Spark (trigger 15 giây, tối đa 50.000 offset mỗi trigger, 200 
 ## Giới hạn đã biết
 
 - Một broker Kafka, replication factor 1. Spark chạy ở chế độ `local[*]`.
-- Giờ khớp lệnh chỉ chính xác tới giây. Khi giây đầu hoặc giây cuối của một phút có nhiều lệnh khác giá, giá mở hoặc đóng của phút đó được chọn theo thứ tự nạp.
+- Dashboard tính tăng/giảm so với giá mở cửa của phiên, không phải giá tham chiếu như bảng giá thông thường, vì API lệnh khớp không gửi giá tham chiếu.
+- Chỉ có lệnh khớp lô chẵn (bảng G1). Lô lẻ và giao dịch thỏa thuận không được lấy, nên tổng khối lượng có thể thấp hơn số liệu toàn thị trường.
 - `TURNOVER` tính theo đơn vị giá của nguồn (nghìn đồng).
 - Chưa đặt compression hoặc retention cho TimescaleDB.
 - Lịch nghỉ lễ chỉ có các ngày cố định. Tết và ngày nghỉ bù cần khai báo qua `VN_MARKET_HOLIDAYS`, và Docker Compose mới chỉ truyền biến này cho Airflow, chưa truyền cho producer.
@@ -256,8 +302,9 @@ Thông số Spark (trigger 15 giây, tối đa 50.000 offset mỗi trigger, 200 
 
 ```
 kafka_producers/
-  real_data_producer.py                    gọi API, xoay vòng mã, gửi Kafka
-  trade_events.py                          tách trang kết quả thành từng lệnh khớp
+  real_data_producer.py                    xoay vòng mã, lấy lệnh mới, gửi Kafka
+  dnse_client.py                           gọi DNSE Lightspeed API
+  trade_events.py                          đổi lệnh khớp của DNSE thành message
 consumers/
   spark_structured_streaming_consumer.py   Kafka -> TimescaleDB
   snowflake_sync_job.py                    TimescaleDB -> Snowflake Bronze
@@ -265,14 +312,19 @@ dags/vnstock_warehouse.py                  DAG Airflow
 warehouse/                                 dbt project
   models/staging, silver, dw               Bronze -> Silver -> dimension, fact, view
   tests/                                   hai test đối chiếu giữa các tầng
-dashboard/ssi_style_dashboard.py
+dashboard/
+  ssi_style_dashboard.py                   các trang Streamlit
+  queries.py                               khối lượng và tăng/giảm cả phiên của từng mã
 scripts/
   timescaledb_init.sql
   snowflake/                               01_setup (chạy tay một lần), 02_tables (loader tự chạy)
   health/  security/  systemd/
+demo/fake_dnse.py                          API giả lập cho bản demo và cho test
 tests/                                     pytest, emulator và dữ liệu mẫu
 airflow_tests/                             test của DAG, chạy trong container Airflow
 DOCS/                                      thiết kế hệ thống và warehouse
+requirements/                              thư viện riêng cho từng image
 docker-compose-timescaledb.yml             toàn bộ pipeline
+docker-compose.streaming-demo.yml          phần luồng với API giả lập
 docker-compose.demo.yml                    phần warehouse với dữ liệu mẫu
 ```

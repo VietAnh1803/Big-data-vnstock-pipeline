@@ -1,0 +1,89 @@
+# The streaming part of the pipeline with made-up trades:
+#   stand-in DNSE API -> producer -> Kafka -> Spark -> TimescaleDB -> dashboard
+# Needs no account, no API key and no .env file, and runs at any hour.
+# Usage: docker compose -f docker-compose.streaming-demo.yml up -d --build
+#
+# The services are the real ones from docker-compose-timescaledb.yml. Only the API address,
+# the tickers and the passwords differ. The project has its own volumes, so made-up trades
+# never mix with collected ones.
+name: vnstock-streaming-demo
+
+services:
+  fake-dnse:
+    image: python:3.11-slim
+    command: python /demo/fake_dnse.py
+    volumes:
+      - ./demo:/demo:ro
+    networks:
+      - vietnam-stock-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8000), 2)"]
+      interval: 3s
+      retries: 20
+
+  timescaledb:
+    extends: { file: docker-compose-timescaledb.yml, service: timescaledb }
+    container_name: !reset null
+    environment:
+      POSTGRES_PASSWORD: demo-only
+    ports: !reset []
+    healthcheck:
+      # Over TCP, which the server only accepts after init.sql has run.
+      test: ["CMD-SHELL", "pg_isready -h localhost -U stock_app -d stock_db"]
+      interval: 5s
+      retries: 20
+
+  zookeeper:
+    extends: { file: docker-compose-timescaledb.yml, service: zookeeper }
+    container_name: !reset null
+    healthcheck:
+      interval: 5s
+      retries: 20
+
+  kafka:
+    extends: { file: docker-compose-timescaledb.yml, service: kafka }
+    container_name: !reset null
+    ports: !reset []
+    healthcheck:
+      interval: 5s
+      retries: 20
+
+  real-data-producer:
+    extends: { file: docker-compose-timescaledb.yml, service: real-data-producer }
+    container_name: !reset null
+    depends_on:
+      fake-dnse:
+        condition: service_healthy
+    environment:
+      DNSE_BASE_URL: http://fake-dnse:8000
+      DNSE_API_KEY: demo-key
+      DNSE_API_SECRET: demo-secret
+      IGNORE_MARKET_HOURS: "true"
+      TICKERS: DEMOA,DEMOB,DEMOC,DEMOD,DEMOE,DEMOF,DEMOG,DEMOH,DEMOI,DEMOJ
+
+  spark-consumer:
+    extends: { file: docker-compose-timescaledb.yml, service: spark-consumer }
+    container_name: !reset null
+    ports: !reset []
+    environment:
+      POSTGRES_PASSWORD: demo-only
+
+  dashboard:
+    extends: { file: docker-compose-timescaledb.yml, service: dashboard }
+    container_name: !reset null
+    ports: !override
+      - "127.0.0.1:8501:8501"
+    environment:
+      POSTGRES_PASSWORD: demo-only
+      DASHBOARD_DATA_SOURCE: legacy
+      DEMO_MODE: "true"
+
+networks:
+  vietnam-stock-network:
+
+volumes:
+  timescaledb_data:
+  zookeeper_data:
+  zookeeper_logs:
+  kafka_data:
+  spark_checkpoint:

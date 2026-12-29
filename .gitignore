@@ -54,8 +54,7 @@ data/*.sql
 data/**/*.sql
 
 # Logs
-logs/*.log
-logs/*.txt
+logs/
 *.log
 
 # Environment Variables

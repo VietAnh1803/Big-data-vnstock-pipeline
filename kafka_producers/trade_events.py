@@ -1,123 +1,116 @@
 """
-Turn a vnstock intraday page into one event per matched trade.
+Turn DNSE trades into one event per matched trade.
 
-What the provider returns (checked in the vnstock v3.5.0 source, KBS and VCI):
-- `volume` is the size of ONE matched trade (KBS `FV`, VCI `matchVol`). It is not
-  the cumulative volume of the day, so it can be summed only if every trade is
-  counted exactly once.
-- `time` is the match time in Vietnam local time, with a precision of one second.
-- `id` is unique for VCI, but KBS builds it from time + price + volume, so two
-  identical trades in the same second share one id.
+What GET /price/{symbol}/trades returns, and how it is read here:
+- `matchQtty` is the size of ONE matched trade, `totalVolumeTraded` the running total of
+  the day. For stocks both are in units of 10 shares. The documentation does not say so,
+  but in its two stock examples totalVolumeTraded * average price equals grossTradeAmount
+  (billion VND) only with a factor of 10.
+- `time` is Vietnam local time (UTC+7) with milliseconds, documented in the DNSE
+  changelog of 2026-05-26.
+- There is no trade id. Every trade raises the running total, so the total after the trade
+  identifies it within a day, also when two identical trades share one millisecond.
 
-An event is therefore identified by (ticker, trade_time, trade_id).
-This module has no Kafka or vnstock dependency, so it can be tested on its own.
+An event is therefore identified by (ticker, trade_time, trade_id), where trade_id is the
+running total in shares. It is zero-padded, so sorting the text gives the matching order.
+This module has no Kafka or HTTP dependency, so it can be tested on its own.
 """
 
-from collections import Counter
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-import pandas as pd
-
-PRICE_FIELDS = ("price", "match_price", "averagePrice", "close")
-VOLUME_FIELDS = ("volume", "match_volume", "match_qtty")
-TIME_FIELDS = ("time", "match_time")
-CHANGE_FIELDS = ("price_change", "change", "prevPriceChange")
+SHARES_PER_VOLUME_UNIT = 10
 
 EventKey = Tuple[str, str, str]
 
 
-def _first_value(row: Mapping[str, Any], names) -> Optional[Any]:
-    """Return the first field that is present and not null."""
-    for name in names:
-        value = row.get(name)
-        if value is not None and not pd.isna(value):
-            return value
-    return None
+def _number(value: Any) -> Optional[float]:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
 
 
-def _number(row: Mapping[str, Any], *names: str) -> Optional[float]:
-    value = pd.to_numeric(_first_value(row, names), errors="coerce")
-    return None if value is None or pd.isna(value) else float(value)
+def _shares(value: Any) -> Optional[int]:
+    number = _number(value)
+    return None if number is None else round(number * SHARES_PER_VOLUME_UNIT)
 
 
 def parse_trade_time(raw: Any, polled_at: datetime) -> Optional[datetime]:
     """
-    Parse the provider's match time as a timezone-aware datetime.
+    Parse the match time as a timezone-aware datetime; naive values are Vietnam time.
 
-    Naive values are Vietnam local time. A bare HH:MM:SS belongs to the polling day.
-    Returns None when the value cannot be parsed: a trade without a time is
-    rejected instead of being stamped with the polling time.
+    Returns None when the value cannot be parsed: a trade without a time is rejected
+    instead of being stamped with the polling time.
     """
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if len(text) <= 8 and ":" in text:
-        text = f"{polled_at.date().isoformat()} {text}"
-    parsed = pd.to_datetime(text, errors="coerce")
-    if pd.isna(parsed):
+    try:
+        parsed = datetime.fromisoformat(str(raw).strip())
+    except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.tz_localize(polled_at.tzinfo)
-    return parsed.tz_convert(polled_at.tzinfo).to_pydatetime()
+        return parsed.replace(tzinfo=polled_at.tzinfo)
+    return parsed.astimezone(polled_at.tzinfo)
 
 
 def event_key(event: Mapping[str, Any]) -> EventKey:
     return event["ticker"], event["trade_time"], event["trade_id"]
 
 
-def page_to_events(page: pd.DataFrame, ticker: str, polled_at: datetime) -> List[Dict[str, Any]]:
+def missing_shares(events: List[Mapping[str, Any]], total_before: int) -> int:
     """
-    Convert one page of trades to events, oldest first.
+    Shares matched after `total_before` that no event accounts for; 0 when nothing is missing.
 
-    Nothing is estimated. Session open/high/low/close stay null unless the provider
-    sends them; the one-minute OHLC is derived from observed prices in the fact load.
-    `change` is the provider's value, or the difference to the previous trade in this
-    page, or null when there is no previous trade.
+    `events` must be in matching order. The running total makes a lost trade visible.
     """
-    trades = []
-    for row in page.to_dict("records"):
-        price = _number(row, *PRICE_FIELDS)
-        volume = _number(row, *VOLUME_FIELDS)
-        trade_time = parse_trade_time(_first_value(row, TIME_FIELDS), polled_at)
-        if price is None or volume is None or trade_time is None:
+    if not events:
+        return 0
+    return int(events[-1]["trade_id"]) - total_before - sum(event["volume"] for event in events)
+
+
+def trades_to_events(
+    trades: Iterable[Mapping[str, Any]], ticker: str, polled_at: datetime, data_source: str = "DNSE"
+) -> List[Dict[str, Any]]:
+    """
+    Convert DNSE trades to events, in matching order.
+
+    Nothing is estimated. `high`, `low` and `open_price` are the session values sent by
+    DNSE; `close_price` stays null. `change` is the difference to the previous trade in
+    this list, or null for the first one.
+    """
+    parsed = []
+    for row in trades:
+        price = _number(row.get("matchPrice"))
+        volume = _shares(row.get("matchQtty"))
+        total = _shares(row.get("totalVolumeTraded"))
+        trade_time = parse_trade_time(row.get("time"), polled_at)
+        if price is None or volume is None or total is None or trade_time is None:
             continue
-        trades.append((trade_time, price, int(volume), row))
-    trades.sort(key=lambda trade: trade[0])
+        parsed.append((trade_time, total, price, volume, row))
+    parsed.sort(key=lambda trade: trade[:2])
 
     events: List[Dict[str, Any]] = []
-    occurrences: Counter = Counter()
     previous_price: Optional[float] = None
-    for trade_time, price, volume, row in trades:
-        # Number identical trades of the same second (#1, #2, ...). If the page starts in
-        # the middle of a second the numbers are lower, never higher, so a trade
-        # can never be counted twice.
-        base_id = str(_first_value(row, ("id",)) or f"{price:g}_{volume}")
-        repeat = occurrences[(trade_time, base_id)]
-        occurrences[(trade_time, base_id)] += 1
-
-        change = _number(row, *CHANGE_FIELDS)
-        if change is None and previous_price is not None:
-            change = price - previous_price
-        base_price = price - change if change is not None else None
+    for trade_time, total, price, volume, row in parsed:
+        change = None if previous_price is None else price - previous_price
+        percent_change = round(change / previous_price * 100, 2) if previous_price else None
         previous_price = price
 
         events.append(
             {
                 "ticker": ticker,
-                "trade_time": trade_time.isoformat(),
-                "trade_id": base_id if repeat == 0 else f"{base_id}#{repeat}",
+                "trade_time": trade_time.isoformat(timespec="milliseconds"),
+                "trade_id": f"{total:012d}",
                 "price": round(price, 2),
                 "volume": volume,
                 "change": None if change is None else round(change, 2),
-                "percent_change": round(change / base_price * 100, 2) if base_price else None,
-                "high": _number(row, "high"),
-                "low": _number(row, "low"),
-                "open_price": _number(row, "open", "open_price"),
-                "close_price": _number(row, "close", "close_price"),
+                "percent_change": percent_change,
+                "high": _number(row.get("highestPrice")),
+                "low": _number(row.get("lowestPrice")),
+                "open_price": _number(row.get("openPrice")),
+                "close_price": None,
                 "quote_time": trade_time.strftime("%H:%M:%S"),
                 "ingest_time": polled_at.isoformat(),
-                "data_source": "VNStock Real Data",
+                "data_source": data_source,
             }
         )
     return events

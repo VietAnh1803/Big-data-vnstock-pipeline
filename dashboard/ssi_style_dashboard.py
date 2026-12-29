@@ -19,9 +19,19 @@ import numpy as np
 from typing import Any, Dict, List, Optional
 import logging
 
+from queries import day_quotes, market_summary, ticker_day_quote
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Set by docker-compose.streaming-demo.yml, where every trade is made up.
+DEMO_MODE = os.getenv("DEMO_MODE", "false").strip().lower() == "true"
+
+DAY_FIGURES_NOTE = (
+    "Khối lượng tính cả phiên gần nhất, tăng/giảm so với giá mở cửa của phiên. "
+    "Giá hiển thị bằng VND (bảng giá nghìn đồng x1000)."
+)
 
 # Page configuration
 st.set_page_config(
@@ -407,6 +417,8 @@ class SSIStyleDashboard:
             'password': os.getenv('POSTGRES_PASSWORD', '')
         }
         self.dashboard_data_source = os.getenv("DASHBOARD_DATA_SOURCE", "snowflake").strip().lower()
+        if self.dashboard_data_source not in ("snowflake", "legacy"):
+            raise ValueError("DASHBOARD_DATA_SOURCE must be snowflake or legacy")
         self.dashboard_lookback_hours = int(os.getenv("DASHBOARD_LOOKBACK_HOURS", "2"))
         self.sf_config = {
             'account': os.getenv('SNOWFLAKE_ACCOUNT', ''),
@@ -745,315 +757,17 @@ class SSIStyleDashboard:
             conn.close()
     
     def get_realtime_quotes(self, limit: int = 100) -> pd.DataFrame:
-        """Get real-time stock quotes from selected source."""
-        if self.dashboard_data_source == "snowflake":
-            query = """
-                SELECT
-                    ticker,
-                    close_price AS price,
-                    volume,
-                    change_abs AS change,
-                    pct_change AS percent_change,
-                    high_price AS high,
-                    low_price AS low,
-                    open_price,
-                    close_price,
-                    bucket_minute AS ingest_time,
-                    CASE
-                        WHEN change_abs > 0 THEN 'up'
-                        WHEN change_abs < 0 THEN 'down'
-                        ELSE 'neutral'
-                    END AS price_trend
-                FROM STOCK_DWH.DW.VW_FACT_QUOTE_1M_ENRICHED
-                WHERE bucket_minute >= DATEADD(hour, -?, CURRENT_TIMESTAMP())
-                QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY bucket_minute DESC) = 1
-                ORDER BY volume DESC, percent_change DESC
-                LIMIT ?
-            """
-            return self.execute_query(query, (self.dashboard_lookback_hours, limit))
+        """Day totals of every ticker, largest volume first."""
+        return self.execute_query(day_quotes(self.dashboard_data_source), (limit,))
 
-        if self.dashboard_data_source == "legacy":
-            query = """
-                WITH latest AS (
-                    SELECT ticker, time, price, volume,
-                           COALESCE(change, 0) AS change, COALESCE(percent_change, 0) AS percent_change,
-                           MAX(price) OVER (PARTITION BY ticker) AS high,
-                           MIN(price) OVER (PARTITION BY ticker) AS low,
-                           FIRST_VALUE(price) OVER (PARTITION BY ticker ORDER BY time, row_id) AS open_price,
-                           price AS close_price,
-                           ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY time DESC, row_id DESC) AS rn
-                    FROM realtime_quotes
-                    WHERE time >= NOW() - INTERVAL '1 hour'
-                )
-                SELECT
-                    ticker, price, volume, change, percent_change, high, low, open_price, close_price,
-                    time as ingest_time,
-                    CASE
-                        WHEN percent_change > 0 THEN 'up'
-                        WHEN percent_change < 0 THEN 'down'
-                        ELSE 'neutral'
-                    END as price_trend
-                FROM latest
-                WHERE rn = 1
-                ORDER BY volume DESC, percent_change DESC
-                LIMIT %s
-            """
-            return self.execute_query(query, (limit,))
-
-        query = """
-            WITH latest AS (
-                SELECT
-                    d.ticker_code AS ticker,
-                    f.close_price AS price,
-                    f.volume,
-                    (f.close_price - f.open_price) AS change,
-                    CASE
-                        WHEN f.open_price IS NULL OR f.open_price = 0 THEN 0
-                        ELSE ((f.close_price - f.open_price) / f.open_price) * 100
-                    END AS percent_change,
-                    f.high_price AS high,
-                    f.low_price AS low,
-                    f.open_price,
-                    f.close_price,
-                    f.bucket_minute AS ingest_time,
-                    ROW_NUMBER() OVER (PARTITION BY d.ticker_code ORDER BY f.bucket_minute DESC) AS rn
-                FROM dw.fact_quote_1m f
-                JOIN dw.dim_ticker d ON d.ticker_sk = f.ticker_sk
-                WHERE f.bucket_minute >= NOW() - (%s || ' hours')::interval
-            )
-            SELECT 
-                ticker,
-                price,
-                volume,
-                change,
-                percent_change,
-                high,
-                low,
-                open_price,
-                close_price,
-                ingest_time,
-                CASE 
-                    WHEN percent_change > 0 THEN 'up'
-                    WHEN percent_change < 0 THEN 'down'
-                    ELSE 'neutral'
-                END as price_trend
-            FROM latest
-            WHERE rn = 1
-            ORDER BY volume DESC, percent_change DESC
-            LIMIT %s
-        """
-        return self.execute_query(query, (self.dashboard_lookback_hours, limit))
-    
     def get_market_summary(self) -> pd.DataFrame:
-        """Get comprehensive market summary from selected source."""
-        if self.dashboard_data_source == "snowflake":
-            query = """
-                WITH latest_quotes AS (
-                    SELECT
-                        ticker,
-                        close_price AS price,
-                        volume,
-                        pct_change AS percent_change,
-                        bucket_minute AS time
-                    FROM STOCK_DWH.DW.VW_FACT_QUOTE_1M_ENRICHED
-                    WHERE bucket_minute >= DATEADD(hour, -?, CURRENT_TIMESTAMP())
-                    QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY bucket_minute DESC) = 1
-                )
-                SELECT
-                    COUNT(DISTINCT ticker) AS total_tickers,
-                    COALESCE(SUM(volume), 0) AS total_volume,
-                    COALESCE(AVG(price), 0) AS avg_price,
-                    COUNT_IF(percent_change > 0) AS gainers,
-                    COUNT_IF(percent_change < 0) AS losers,
-                    COUNT_IF(COALESCE(percent_change, 0) = 0) AS unchanged,
-                    MAX(time) AS last_update
-                FROM latest_quotes
-            """
-            return self.execute_query(query, (self.dashboard_lookback_hours,))
+        """Totals of the latest trading day over all tickers."""
+        return self.execute_query(market_summary(self.dashboard_data_source))
 
-        if self.dashboard_data_source == "legacy":
-            query = """
-                WITH latest_quotes AS (
-                    SELECT DISTINCT ON (ticker)
-                        ticker, price, volume, percent_change, time
-                    FROM realtime_quotes
-                    WHERE time >= NOW() - INTERVAL '1 hour'
-                    ORDER BY ticker, time DESC
-                )
-                SELECT
-                    COUNT(DISTINCT ticker) as total_tickers,
-                    COALESCE(SUM(volume), 0) as total_volume,
-                    COALESCE(AVG(price), 0) as avg_price,
-                    COUNT(CASE WHEN percent_change > 0 THEN 1 END) as gainers,
-                    COUNT(CASE WHEN percent_change < 0 THEN 1 END) as losers,
-                    COUNT(CASE WHEN percent_change = 0 THEN 1 END) as unchanged,
-                    MAX(time) as last_update
-                FROM latest_quotes
-            """
-            return self.execute_query(query)
-
-        query = """
-            WITH latest_quotes AS (
-                SELECT DISTINCT ON (d.ticker_code)
-                    d.ticker_code AS ticker,
-                    f.close_price AS price,
-                    f.volume,
-                    CASE
-                        WHEN f.open_price IS NULL OR f.open_price = 0 THEN 0
-                        ELSE ((f.close_price - f.open_price) / f.open_price) * 100
-                    END AS percent_change,
-                    f.bucket_minute AS time
-                FROM dw.fact_quote_1m f
-                JOIN dw.dim_ticker d ON d.ticker_sk = f.ticker_sk
-                WHERE f.bucket_minute >= NOW() - (%s || ' hours')::interval
-                ORDER BY d.ticker_code, f.bucket_minute DESC
-            )
-            SELECT 
-                COUNT(DISTINCT ticker) as total_tickers,
-                COALESCE(SUM(volume), 0) as total_volume,
-                COALESCE(AVG(price), 0) as avg_price,
-                COUNT(CASE WHEN percent_change > 0 THEN 1 END) as gainers,
-                COUNT(CASE WHEN percent_change < 0 THEN 1 END) as losers,
-                COUNT(CASE WHEN percent_change = 0 THEN 1 END) as unchanged,
-                MAX(time) as last_update
-            FROM latest_quotes
-        """
-        return self.execute_query(query, (self.dashboard_lookback_hours,))
-    
     def get_top_performers(self, limit: int = 20) -> pd.DataFrame:
-        """Get top performing stocks from selected source."""
-        if self.dashboard_data_source == "snowflake":
-            query = """
-                SELECT
-                    ticker,
-                    close_price AS price,
-                    pct_change AS percent_change,
-                    volume,
-                    change_abs AS change,
-                    bucket_minute AS ingest_time
-                FROM STOCK_DWH.DW.VW_FACT_QUOTE_1M_ENRICHED
-                WHERE bucket_minute >= DATEADD(hour, -?, CURRENT_TIMESTAMP())
-                QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY bucket_minute DESC) = 1
-                ORDER BY percent_change DESC
-                LIMIT ?
-            """
-            return self.execute_query(query, (self.dashboard_lookback_hours, limit))
+        """Day totals of every ticker, largest rise first."""
+        return self.execute_query(day_quotes(self.dashboard_data_source, "percent_change DESC"), (limit,))
 
-        if self.dashboard_data_source == "legacy":
-            query = """
-                WITH latest AS (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY time DESC) AS rn
-                    FROM realtime_quotes
-                    WHERE time >= NOW() - INTERVAL '1 hour'
-                      AND percent_change IS NOT NULL
-                )
-                SELECT ticker, price, percent_change, volume, change, time as ingest_time
-                FROM latest
-                WHERE rn = 1
-                ORDER BY percent_change DESC
-                LIMIT %s
-            """
-            return self.execute_query(query, (limit,))
-
-        query = """
-            WITH latest AS (
-                SELECT
-                    d.ticker_code AS ticker,
-                    f.close_price AS price,
-                    CASE
-                        WHEN f.open_price IS NULL OR f.open_price = 0 THEN 0
-                        ELSE ((f.close_price - f.open_price) / f.open_price) * 100
-                    END AS percent_change,
-                    f.volume,
-                    (f.close_price - f.open_price) AS change,
-                    f.bucket_minute AS ingest_time,
-                    ROW_NUMBER() OVER (PARTITION BY d.ticker_code ORDER BY f.bucket_minute DESC) AS rn
-                FROM dw.fact_quote_1m f
-                JOIN dw.dim_ticker d ON d.ticker_sk = f.ticker_sk
-                WHERE f.bucket_minute >= NOW() - (%s || ' hours')::interval
-            )
-            SELECT 
-                ticker,
-                price,
-                percent_change,
-                volume,
-                change,
-                ingest_time
-            FROM latest
-            WHERE rn = 1
-              AND percent_change IS NOT NULL
-            ORDER BY percent_change DESC
-            LIMIT %s
-        """
-        return self.execute_query(query, (self.dashboard_lookback_hours, limit))
-    
-    def get_worst_performers(self, limit: int = 20) -> pd.DataFrame:
-        """Get worst performing stocks from selected source."""
-        if self.dashboard_data_source == "snowflake":
-            query = """
-                SELECT
-                    ticker,
-                    close_price AS price,
-                    pct_change AS percent_change,
-                    volume,
-                    change_abs AS change,
-                    bucket_minute AS ingest_time
-                FROM STOCK_DWH.DW.VW_FACT_QUOTE_1M_ENRICHED
-                WHERE bucket_minute >= DATEADD(hour, -?, CURRENT_TIMESTAMP())
-                QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY bucket_minute DESC) = 1
-                ORDER BY percent_change ASC
-                LIMIT ?
-            """
-            return self.execute_query(query, (self.dashboard_lookback_hours, limit))
-
-        if self.dashboard_data_source == "legacy":
-            query = """
-                WITH latest AS (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY time DESC) AS rn
-                    FROM realtime_quotes
-                    WHERE time >= NOW() - INTERVAL '1 hour'
-                      AND percent_change IS NOT NULL
-                )
-                SELECT ticker, price, percent_change, volume, change, time as ingest_time
-                FROM latest
-                WHERE rn = 1
-                ORDER BY percent_change ASC
-                LIMIT %s
-            """
-            return self.execute_query(query, (limit,))
-
-        query = """
-            WITH latest AS (
-                SELECT
-                    d.ticker_code AS ticker,
-                    f.close_price AS price,
-                    CASE
-                        WHEN f.open_price IS NULL OR f.open_price = 0 THEN 0
-                        ELSE ((f.close_price - f.open_price) / f.open_price) * 100
-                    END AS percent_change,
-                    f.volume,
-                    (f.close_price - f.open_price) AS change,
-                    f.bucket_minute AS ingest_time,
-                    ROW_NUMBER() OVER (PARTITION BY d.ticker_code ORDER BY f.bucket_minute DESC) AS rn
-                FROM dw.fact_quote_1m f
-                JOIN dw.dim_ticker d ON d.ticker_sk = f.ticker_sk
-                WHERE f.bucket_minute >= NOW() - (%s || ' hours')::interval
-            )
-            SELECT 
-                ticker,
-                price,
-                percent_change,
-                volume,
-                change,
-                ingest_time
-            FROM latest
-            WHERE rn = 1
-              AND percent_change IS NOT NULL
-            ORDER BY percent_change ASC
-            LIMIT %s
-        """
-        return self.execute_query(query, (self.dashboard_lookback_hours, limit))
-    
     def get_stock_history(self, ticker: str, days: int = 30) -> pd.DataFrame:
         """Get historical data for a specific stock from selected source."""
         if self.dashboard_data_source == "snowflake":
@@ -1344,6 +1058,8 @@ class SSIStyleDashboard:
     def display_header(self):
         """Display SSI-style header"""
         st.markdown('<h1 class="main-header">Vietnam Stock Market Dashboard</h1>', unsafe_allow_html=True)
+        if DEMO_MODE:
+            st.warning("BẢN DEMO: mọi mã, giá và khối lượng trên trang này là số tự tạo, không phải dữ liệu thị trường.")
         now_vn = self._now_vn()
         market_status, market_status_class = self._get_market_status(now_vn)
         
@@ -1374,7 +1090,7 @@ class SSIStyleDashboard:
                 st.session_state.last_update = self._now_vn()
                 st.rerun()
         
-        if market_status != "Đang giao dịch":
+        if market_status != "Đang giao dịch" and not DEMO_MODE:
             st.info("Thị trường hiện không giao dịch. Dashboard giữ dữ liệu gần nhất, không kỳ vọng tick realtime mới.")
 
         st.markdown("---")
@@ -1382,7 +1098,7 @@ class SSIStyleDashboard:
     def display_market_overview(self):
         """Display market overview with SSI-style metrics"""
         st.markdown('<h2 class="sub-header">Tổng Quan Thị Trường</h2>', unsafe_allow_html=True)
-        st.caption("Đơn vị giá hiển thị: VND (quy đổi từ bảng giá nghìn đồng x1000).")
+        st.caption(DAY_FIGURES_NOTE)
         
         market_summary = self.get_market_summary()
         
@@ -1429,7 +1145,7 @@ class SSIStyleDashboard:
     def display_price_board(self):
         """Display SSI-style price board"""
         st.markdown('<h2 class="sub-header">Bảng Giá Real-time</h2>', unsafe_allow_html=True)
-        st.caption("Đơn vị giá hiển thị: VND (quy đổi từ bảng giá nghìn đồng x1000).")
+        st.caption(DAY_FIGURES_NOTE)
         
         # Search and filter
         col1, col2, col3 = st.columns([2, 1, 1])
@@ -1485,7 +1201,7 @@ class SSIStyleDashboard:
     def display_top_performers(self, top_n: int = 20, min_volume: int = 0, focus_tickers: Optional[List[str]] = None):
         """Display top performers"""
         st.markdown('<h2 class="sub-header">Top Cổ Phiếu Tăng Giá</h2>', unsafe_allow_html=True)
-        st.caption("Đơn vị giá hiển thị: VND (quy đổi từ bảng giá nghìn đồng x1000).")
+        st.caption(DAY_FIGURES_NOTE)
         trend_filter = st.selectbox(
             "Lọc xu hướng trong Top performers:",
             ["Tất cả", "Xu hướng tăng", "Xu hướng giảm", "Không đổi"],
@@ -1568,7 +1284,7 @@ class SSIStyleDashboard:
     def display_stock_analysis(self, focus_tickers: Optional[List[str]] = None):
         """Display individual stock analysis"""
         st.markdown('<h2 class="sub-header">Phân Tích Cổ Phiếu</h2>', unsafe_allow_html=True)
-        st.caption("Đơn vị giá hiển thị: VND (quy đổi từ bảng giá nghìn đồng x1000).")
+        st.caption(DAY_FIGURES_NOTE)
         
         # Get available tickers (only active ones with recent data)
         if self.dashboard_data_source == "snowflake":
@@ -1646,64 +1362,10 @@ class SSIStyleDashboard:
             
             if selected_ticker:
                 # Get current quote
-                if self.dashboard_data_source == "snowflake":
-                    current_quote = self.execute_query(
-                        """
-                        SELECT
-                            ticker,
-                            close_price AS price,
-                            change_abs AS change,
-                            pct_change AS percent_change,
-                            volume,
-                            high_price AS high,
-                            low_price AS low,
-                            bucket_minute AS time
-                        FROM STOCK_DWH.DW.VW_FACT_QUOTE_1M_ENRICHED
-                        WHERE ticker = ?
-                        QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY bucket_minute DESC) = 1
-                        """,
-                        (selected_ticker,)
-                    )
-                elif self.dashboard_data_source == "legacy":
-                    current_quote = self.execute_query(
-                        """
-                        SELECT ticker, price, COALESCE(change, 0) AS change,
-                               COALESCE(percent_change, 0) AS percent_change, volume,
-                               MAX(price) OVER () AS high, MIN(price) OVER () AS low, time
-                        FROM realtime_quotes
-                        WHERE ticker = %s
-                          AND time >= (SELECT DATE_TRUNC('day', MAX(time) AT TIME ZONE 'Asia/Ho_Chi_Minh')
-                                              AT TIME ZONE 'Asia/Ho_Chi_Minh'
-                                       FROM realtime_quotes WHERE ticker = %s)
-                        ORDER BY time DESC, row_id DESC
-                        LIMIT 1
-                        """,
-                        (selected_ticker, selected_ticker)
-                    )
-                else:
-                    current_quote = self.execute_query(
-                        """
-                        SELECT
-                            d.ticker_code AS ticker,
-                            f.close_price AS price,
-                            (f.close_price - f.open_price) AS change,
-                            CASE
-                                WHEN f.open_price IS NULL OR f.open_price = 0 THEN 0
-                                ELSE ((f.close_price - f.open_price) / f.open_price) * 100
-                            END AS percent_change,
-                            f.volume,
-                            f.high_price AS high,
-                            f.low_price AS low,
-                            f.bucket_minute AS time
-                        FROM dw.fact_quote_1m f
-                        JOIN dw.dim_ticker d ON d.ticker_sk = f.ticker_sk
-                        WHERE d.ticker_code = %s
-                        ORDER BY f.bucket_minute DESC
-                        LIMIT 1
-                        """,
-                        (selected_ticker,)
-                    )
-                
+                current_quote = self.execute_query(
+                    ticker_day_quote(self.dashboard_data_source), (selected_ticker, selected_ticker)
+                )
+
                 if not current_quote.empty:
                     quote = current_quote.iloc[0]
                     quote_price = self._vnd(quote['price'])
@@ -1772,64 +1434,13 @@ class SSIStyleDashboard:
                     # Auto-refresh toggle
                     auto_refresh = st.checkbox("Tự động làm mới sau mỗi 10 giây", value=False, key=f"auto_refresh_{selected_ticker}")
                     
-                    # Get historical data with minute-level granularity for MA calculation
-                    if self.dashboard_data_source == "snowflake":
-                        query = """
-                            SELECT 
-                                TICKER as symbol,
-                                EVENT_TIME as datetime,
-                                OPEN_PRICE as open,
-                                HIGH,
-                                LOW,
-                                CLOSE_PRICE as close,
-                                VOLUME
-                            FROM STOCK_DWH.SILVER.REALTIME_QUOTES_CLEAN
-                            WHERE TICKER = ?
-                              AND EVENT_TIME >= DATEADD(day, -?, CURRENT_TIMESTAMP())
-                            ORDER BY EVENT_TIME ASC
-                        """
-                    elif self.dashboard_data_source == "legacy":
-                        query = """
-                            SELECT 
-                                ticker as symbol,
-                                time as datetime,
-                                open_price as open,
-                                high,
-                                low,
-                                close_price as close,
-                                volume
-                            FROM realtime_quotes
-                            WHERE ticker = %s
-                            AND time >= NOW() - INTERVAL %s
-                            ORDER BY time ASC
-                        """
-                    else:
-                        query = """
-                            SELECT 
-                                ticker as symbol,
-                                event_time as datetime,
-                                open_price as open,
-                                high,
-                                low,
-                                close_price as close,
-                                volume
-                            FROM silver.realtime_quotes_clean
-                            WHERE ticker = %s
-                            AND event_time >= NOW() - INTERVAL %s
-                            ORDER BY event_time ASC
-                        """
-                    
+                    # One-minute candles built from the matched trades
                     try:
-                        # Format interval string
-                        interval_str = f"{days} days"
-                        query_params = (selected_ticker, days) if self.dashboard_data_source == "snowflake" else (selected_ticker, interval_str)
-                        data = self.execute_query(query, query_params)
-                        
+                        data = self.get_stock_history(selected_ticker, days).rename(columns={"date": "datetime"})
+
                         if not data.empty:
-                            # Convert datetime to datetime type if needed
-                            if not pd.api.types.is_datetime64_any_dtype(data['datetime']):
-                                data['datetime'] = pd.to_datetime(data['datetime'])
-                            
+                            data['datetime'] = pd.to_datetime(data['datetime'], utc=True).dt.tz_convert(self.VN_TZ)
+
                             # Convert numeric columns
                             data['open'] = pd.to_numeric(data['open'], errors='coerce')
                             data['high'] = pd.to_numeric(data['high'], errors='coerce')
@@ -1976,26 +1587,6 @@ class SSIStyleDashboard:
                                 volume_label = f"Tổng Khối Lượng ({time_range})"
                                 st.metric(volume_label, f"{total_volume:,}")
 
-                                # Thông tin gần nhất
-                                latest = data.iloc[-1]
-                                if len(data) > 1:
-                                    prev = data.iloc[-2]
-                                    change = latest['close'] - prev['close']
-                                    pct = (change / prev['close'] * 100) if prev['close'] > 0 else 0
-                                else:
-                                    change = 0
-                                    pct = 0
-                                
-                                color = "#26a69a" if change >= 0 else "#ef5350"
-                                st.markdown(f"""
-                                    <div style="font-size:18px; margin-top:15px;">
-                                        <b>Giá hiện tại:</b> {latest['close']:,.0f} VND &nbsp;&nbsp;
-                                        <span style="color:{color};">
-                                            ({change:+,.0f} / {pct:+.2f}%)
-                                        </span>
-                                    </div>
-                                """, unsafe_allow_html=True)
-                                
                                 # Auto-refresh logic
                                 if auto_refresh:
                                     import time
@@ -2163,7 +1754,8 @@ class SSIStyleDashboard:
         st.markdown("---")
         st.markdown("### Vietnam Stock Market Dashboard")
         st.markdown(f"**Khu Vực Hiện Tại:** {section}")
-        st.markdown("**Nền Tảng:** Kafka + PostgreSQL + Streamlit | **Nguồn:** VNStock Real-time")
+        source = "API giả lập, số liệu tự tạo" if DEMO_MODE else "DNSE"
+        st.markdown(f"**Nền Tảng:** Kafka + PostgreSQL + Streamlit | **Nguồn:** {source}")
         st.markdown(f"**Cập Nhật (Giờ VN):** {self._now_vn().strftime('%Y-%m-%d %H:%M:%S')}")
 
 def main():

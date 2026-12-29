@@ -1,0 +1,8 @@
+# Dashboard image (Python 3.11)
+streamlit==1.28.1
+pandas==2.0.3
+numpy==1.24.3
+plotly==5.15.0
+psycopg2-binary==2.9.7
+snowflake-connector-python==4.4.0
+pyarrow==19.0.1  # needed by streamlit; newer versions need numpy 2

@@ -16,11 +16,11 @@ ENV TZ=Asia/Ho_Chi_Minh
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
 # Copy requirements and install Python dependencies
-COPY requirements.txt .
+COPY requirements/producer.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy producer files
-COPY kafka_producers/real_data_producer.py kafka_producers/trade_events.py ./
+COPY kafka_producers/real_data_producer.py kafka_producers/dnse_client.py kafka_producers/trade_events.py ./
 COPY kafka_producers/__init__.py ./kafka_producers/
 
 # Health check (process exists)

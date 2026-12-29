@@ -1,0 +1,4 @@
+# Producer image (Python 3.11). The only image that calls the market data source.
+kafka-python==2.0.2
+pytz==2023.3
+requests==2.32.4

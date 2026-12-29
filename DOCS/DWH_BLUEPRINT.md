@@ -4,7 +4,7 @@ Tài liệu này mô tả kiến trúc **mục tiêu**. Những gì đang chạy
 
 ## 1) Target Architecture
 
-- **Realtime serving path**: `VNStock -> Kafka -> Spark -> TimescaleDB (serving cache)`
+- **Realtime serving path**: `DNSE -> Kafka -> Spark -> TimescaleDB (serving cache)`
 - **Warehouse path (source of truth)**: `Kafka/Timescale -> Snowflake BRONZE -> SILVER -> GOLD`
 - **BI path**: Dashboard/BI tools chỉ đọc từ `GOLD`.
 
@@ -94,7 +94,7 @@ KPI vận hành:
 
 ## 9) Rollout Plan
 
-1. Stabilize ingest (done): vnstock v3 + rate limit aware.
+1. Stabilize ingest (done): DNSE Lightspeed API + rate limit aware.
 2. Create and validate Snowflake schemas/tables.
 3. Run shadow mode: build gold song song, chưa switch dashboard.
 4. Reconcile metrics giữa dashboard cũ và gold marts.
