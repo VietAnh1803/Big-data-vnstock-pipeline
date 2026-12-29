@@ -4,7 +4,7 @@
 
 Pipeline gần real-time cho lệnh khớp chứng khoán Việt Nam: Kafka → Spark Structured Streaming → TimescaleDB → Snowflake (Bronze / Silver / DW) → Streamlit. Airflow điều phối phần warehouse, dbt dựng Silver và star schema.
 
-Dự án bắt đầu là bài tập lớn môn Big Data của một nhóm ba người. Đây là bản prototype chạy trên một máy bằng Docker Compose, không phải hệ thống production.
+Dự án bắt đầu là bài tập lớn môn Big Data của một nhóm ba người, toàn bộ code do [VietAnh1803](https://github.com/VietAnh1803) viết. Đây là bản prototype chạy trên một máy bằng Docker Compose, không phải hệ thống production.
 
 > **Trạng thái (12/2026): chưa chạy với dữ liệu live.** Producer dùng [DNSE Lightspeed API](https://developers.dnse.com.vn), thay cho `vnstock` 3.x đã ngừng hoạt động. API này cần tài khoản chứng khoán, nên luồng từ producer tới dashboard mới được kiểm chứng với một API giả lập và số liệu tự tạo. Bạn có thể [chạy thử bản demo đó](#chạy-thử-bản-demo) mà không cần tài khoản nào.
 
