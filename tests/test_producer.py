@@ -1,16 +1,17 @@
 """Polling and publishing: every trade once, and a failed send is repeated by the next poll."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 import pytz
-from fake_dnse import API_KEY, API_SECRET, FakeDnse, day_of_trades
 from kafka.errors import KafkaTimeoutError
 
+from demo.fake_dnse import API_KEY, API_SECRET, DemoMarket, FakeDnse, day_of_trades
 from kafka_producers import real_data_producer
 from kafka_producers.dnse_client import DnseClient
 from kafka_producers.real_data_producer import VietnamStockRealDataProducer
+from kafka_producers.trade_events import event_key
 
 ZONE = pytz.timezone("Asia/Ho_Chi_Minh")
 
@@ -18,6 +19,7 @@ ZONE = pytz.timezone("Asia/Ho_Chi_Minh")
 class FakeKafka:
     def __init__(self):
         self.sent = []
+        self.events = []
         self.broken = False
 
     def send(self, topic, key, value):
@@ -29,6 +31,7 @@ class FakeKafka:
 
         if not broken:
             self.sent.append(value["quote_time"])
+            self.events.append(value)
         return SimpleNamespace(get=get)
 
     def flush(self):
@@ -61,6 +64,10 @@ def producer(clock):
     producer.timezone = ZONE
     producer.source = DnseClient(API_KEY, API_SECRET, server.url)
     producer._published = {}
+    producer.data_source = "DEMO"
+    producer.ignore_market_hours = False
+    producer.vn_market_holidays = set()
+    producer.market_open_hour, producer.market_close_hour = 9, 15
     producer.producer = FakeKafka()
     producer.dnse = server
     yield producer
@@ -140,3 +147,33 @@ def test_a_trade_missing_from_the_response_is_logged(producer, caplog):
     poll(producer)
 
     assert "100 matched shares are in the day's total but in no trade received" in caplog.text
+
+
+def test_market_hours_apply_unless_the_demo_ignores_them(producer, clock):
+    clock("20:00")
+    assert not producer._is_market_open()
+
+    producer.ignore_market_hours = True
+    assert producer._is_market_open()
+
+
+def test_the_demo_market_is_consistent_across_midnight(producer, clock, caplog):
+    """The made-up trades must obey the rules the pipeline relies on, or the demo proves nothing."""
+    midnight = ZONE.localize(datetime(2026, 1, 15))
+    producer.dnse.page_size = 100
+    market = DemoMarket(producer.dnse, midnight - timedelta(minutes=2), seed=1)
+
+    clock("23:58")
+    events = producer._fetch_new_trades("DEMOA")
+    producer._publish_to_kafka("realtime_quotes", "DEMOA", events)
+    for second in range(120, -60, -1):
+        market.tick(midnight - timedelta(seconds=second))
+    clock("00:02", day=15)
+    events = producer._fetch_new_trades("DEMOA")
+    producer._publish_to_kafka("realtime_quotes", "DEMOA", events)
+
+    today = [event for event in producer.producer.events if event["trade_time"].startswith("2026-01-15")]
+    assert today and sum(event["volume"] for event in today) == int(today[-1]["trade_id"])
+    assert len({event_key(event) for event in producer.producer.events}) == len(producer.producer.events)
+    assert {event["data_source"] for event in producer.producer.events} == {"DEMO"}
+    assert "in no trade received" not in caplog.text

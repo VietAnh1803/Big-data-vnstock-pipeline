@@ -23,6 +23,9 @@ import logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Set by docker-compose.streaming-demo.yml, where every trade is made up.
+DEMO_MODE = os.getenv("DEMO_MODE", "false").strip().lower() == "true"
+
 # Page configuration
 st.set_page_config(
     page_title="Vietnam Stock Market Dashboard",
@@ -1344,6 +1347,8 @@ class SSIStyleDashboard:
     def display_header(self):
         """Display SSI-style header"""
         st.markdown('<h1 class="main-header">Vietnam Stock Market Dashboard</h1>', unsafe_allow_html=True)
+        if DEMO_MODE:
+            st.warning("BẢN DEMO: mọi mã, giá và khối lượng trên trang này là số tự tạo, không phải dữ liệu thị trường.")
         now_vn = self._now_vn()
         market_status, market_status_class = self._get_market_status(now_vn)
         
@@ -1374,7 +1379,7 @@ class SSIStyleDashboard:
                 st.session_state.last_update = self._now_vn()
                 st.rerun()
         
-        if market_status != "Đang giao dịch":
+        if market_status != "Đang giao dịch" and not DEMO_MODE:
             st.info("Thị trường hiện không giao dịch. Dashboard giữ dữ liệu gần nhất, không kỳ vọng tick realtime mới.")
 
         st.markdown("---")
@@ -2163,7 +2168,8 @@ class SSIStyleDashboard:
         st.markdown("---")
         st.markdown("### Vietnam Stock Market Dashboard")
         st.markdown(f"**Khu Vực Hiện Tại:** {section}")
-        st.markdown("**Nền Tảng:** Kafka + PostgreSQL + Streamlit | **Nguồn:** DNSE")
+        source = "API giả lập, số liệu tự tạo" if DEMO_MODE else "DNSE"
+        st.markdown(f"**Nền Tảng:** Kafka + PostgreSQL + Streamlit | **Nguồn:** {source}")
         st.markdown(f"**Cập Nhật (Giờ VN):** {self._now_vn().strftime('%Y-%m-%d %H:%M:%S')}")
 
 def main():

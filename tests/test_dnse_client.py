@@ -3,8 +3,8 @@
 from datetime import datetime
 
 import pytest
-from fake_dnse import API_KEY, API_SECRET, VIETNAM, FakeDnse, day_of_trades
 
+from demo.fake_dnse import API_KEY, API_SECRET, VIETNAM, FakeDnse, day_of_trades
 from kafka_producers.dnse_client import DnseClient, DnseError, signature_header
 
 DAY = datetime(2026, 1, 14, tzinfo=VIETNAM)

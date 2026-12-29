@@ -6,7 +6,7 @@ Pipeline gần real-time cho lệnh khớp chứng khoán Việt Nam: Kafka → 
 
 Dự án bắt đầu là bài tập lớn môn Big Data của một nhóm ba người. Đây là bản prototype chạy trên một máy bằng Docker Compose, không phải hệ thống production.
 
-> **Trạng thái (12/2026): chưa chạy với dữ liệu live.** Producer đã chuyển từ `vnstock` 3.x (ngừng hoạt động) sang [DNSE Lightspeed API](https://developers.dnse.com.vn). Luồng từ producer tới TimescaleDB và dashboard đã chạy bằng Docker Compose với một máy chủ giả lập DNSE và dữ liệu tự đặt: khởi động lại producer và Spark giữa chừng, số lệnh và khối lượng của từng mã vẫn khớp với nguồn. Chưa chạy với khóa thật. Xem [Kiểm thử](#kiểm-thử).
+> **Trạng thái (12/2026): chưa chạy với dữ liệu live.** Producer dùng [DNSE Lightspeed API](https://developers.dnse.com.vn), thay cho `vnstock` 3.x đã ngừng hoạt động. API này cần tài khoản chứng khoán, nên luồng từ producer tới dashboard mới được kiểm chứng với một API giả lập và số liệu tự tạo. Bạn có thể [chạy thử bản demo đó](#chạy-thử-bản-demo) mà không cần tài khoản nào.
 
 ## Kiến trúc
 
@@ -134,6 +134,33 @@ docker compose exec -w /opt/pipeline/warehouse airflow /opt/warehouse/bin/dbt sh
 docker compose down -v
 ```
 
+## Chạy thử bản demo
+
+Chỉ cần Docker Compose 2.24 trở lên và khoảng 2 GB RAM. Không cần tài khoản, khóa API hay file `.env`, và chạy được vào bất kỳ giờ nào.
+
+```bash
+docker compose -f docker-compose.streaming-demo.yml up -d --build
+```
+
+Mở http://localhost:8501 sau khoảng một phút kể từ khi các container đã chạy. Compose sẽ cảnh báo các biến `SNOWFLAKE_*` chưa đặt; bản demo không dùng Snowflake nên bỏ qua được.
+
+Đây là producer, Kafka, Spark, TimescaleDB và dashboard thật của dự án. Chỉ có DNSE được thay bằng `demo/fake_dnse.py`, một máy chủ nhỏ kiểm tra chữ ký, phân trang và trả về đúng cấu trúc trong tài liệu của DNSE. Mười mã `DEMOA` đến `DEMOJ` không có thật, giá và khối lượng là số ngẫu nhiên, và mọi dòng được ghi `data_source = 'DEMO'`.
+
+Thử làm hỏng pipeline rồi kiểm tra có mất hay trùng lệnh nào không:
+
+```bash
+docker compose -f docker-compose.streaming-demo.yml restart -t 0 real-data-producer spark-consumer
+docker compose -f docker-compose.streaming-demo.yml exec timescaledb psql -U stock_app -d stock_db -c "SELECT ticker, count(*) AS trades, sum(volume) AS shares, max(trade_id)::bigint AS running_total FROM realtime_quotes WHERE time >= date_trunc('day', now(), 'Asia/Ho_Chi_Minh') GROUP BY ticker ORDER BY ticker"
+```
+
+`running_total` là khối lượng lũy kế trong ngày do nguồn gửi. Nếu mỗi lệnh được đếm đúng một lần, `shares` phải bằng `running_total` ở mọi mã.
+
+Dọn dẹp:
+
+```bash
+docker compose -f docker-compose.streaming-demo.yml down -v
+```
+
 ## Kiểm thử
 
 Cần Python 3.11 và Java 17.
@@ -145,7 +172,7 @@ pytest
 
 Nếu máy đã cài sẵn Spark, hãy bỏ biến `SPARK_HOME` khi chạy test để dùng đúng PySpark 3.5. Trên Windows, đặt thêm `PYSPARK_PYTHON` bằng đường dẫn tới `python.exe` của môi trường ảo.
 
-Test không cần tài khoản DNSE: client gọi một máy chủ giả lập (`tests/fake_dnse.py`) có kiểm tra chữ ký và phân trang. Dữ liệu trong test là tự đặt theo cấu trúc trong tài liệu, vì điều khoản của DNSE không cho đưa dữ liệu của họ cho bên thứ ba.
+Test không cần tài khoản DNSE: client gọi một máy chủ giả lập (`demo/fake_dnse.py`) có kiểm tra chữ ký và phân trang. Dữ liệu trong test là tự đặt theo cấu trúc trong tài liệu, vì điều khoản của DNSE không cho đưa dữ liệu của họ cho bên thứ ba.
 
 Test cũng không cần tài khoản Snowflake. Loader và dbt (adapter `dbt-snowflake`) kết nối tới [fakesnow](https://github.com/tekumara/fakesnow), một server giả lập Snowflake dùng DuckDB, bằng đúng cấu hình dùng cho tài khoản thật. Vì vậy SQL chạy trong test chính là SQL Snowflake của dự án, không phải một bản viết lại cho DuckDB.
 
@@ -247,7 +274,7 @@ Trừ dashboard, các cổng chỉ mở trên `127.0.0.1`.
 |------|----------|---------|
 | `COLLECTION_INTERVAL` | 10 | Số giây giữa hai vòng gọi API |
 | `DNSE_API_KEY`, `DNSE_API_SECRET` | trống | Khóa DNSE Lightspeed API. Thiếu khóa thì producer báo lỗi và không chạy |
-| `DNSE_BASE_URL` | `https://openapi.dnse.com.vn` | Đổi khi chạy với máy chủ giả lập |
+| `DNSE_BASE_URL` | `https://openapi.dnse.com.vn` | Với địa chỉ khác, dữ liệu được ghi là `DEMO` |
 | `MAX_REQUESTS_PER_MINUTE` | 100 | Số mã được hỏi mỗi phút. Mã có nhiều trang lệnh tốn thêm request |
 | `MAX_TICKERS_IN_ROTATION` | 30 | Số mã trong vòng xoay |
 | `USE_LARGECAP_FIRST` | true | Ưu tiên mã vốn hóa lớn |
@@ -288,10 +315,12 @@ scripts/
   timescaledb_init.sql
   snowflake/                               01_setup (chạy tay một lần), 02_tables (loader tự chạy)
   health/  security/  systemd/
+demo/fake_dnse.py                          API giả lập cho bản demo và cho test
 tests/                                     pytest, emulator và dữ liệu mẫu
 airflow_tests/                             test của DAG, chạy trong container Airflow
 DOCS/                                      thiết kế hệ thống và warehouse
 requirements/                              thư viện riêng cho từng image
 docker-compose-timescaledb.yml             toàn bộ pipeline
+docker-compose.streaming-demo.yml          phần luồng với API giả lập
 docker-compose.demo.yml                    phần warehouse với dữ liệu mẫu
 ```

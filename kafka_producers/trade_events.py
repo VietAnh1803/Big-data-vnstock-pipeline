@@ -20,7 +20,6 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 SHARES_PER_VOLUME_UNIT = 10
-DATA_SOURCE = "DNSE"
 
 EventKey = Tuple[str, str, str]
 
@@ -68,7 +67,9 @@ def missing_shares(events: List[Mapping[str, Any]], total_before: int) -> int:
     return int(events[-1]["trade_id"]) - total_before - sum(event["volume"] for event in events)
 
 
-def trades_to_events(trades: Iterable[Mapping[str, Any]], ticker: str, polled_at: datetime) -> List[Dict[str, Any]]:
+def trades_to_events(
+    trades: Iterable[Mapping[str, Any]], ticker: str, polled_at: datetime, data_source: str = "DNSE"
+) -> List[Dict[str, Any]]:
     """
     Convert DNSE trades to events, in matching order.
 
@@ -109,7 +110,7 @@ def trades_to_events(trades: Iterable[Mapping[str, Any]], ticker: str, polled_at
                 "close_price": None,
                 "quote_time": trade_time.strftime("%H:%M:%S"),
                 "ingest_time": polled_at.isoformat(),
-                "data_source": DATA_SOURCE,
+                "data_source": data_source,
             }
         )
     return events

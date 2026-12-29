@@ -3,8 +3,8 @@
 from datetime import datetime
 
 import pytz
-from fake_dnse import day_of_trades
 
+from demo.fake_dnse import day_of_trades
 from kafka_producers.trade_events import event_key, missing_shares, trades_to_events
 
 POLLED_AT = datetime.now(pytz.timezone("Asia/Ho_Chi_Minh")).replace(2026, 1, 14, 10, 0, 0, 0)

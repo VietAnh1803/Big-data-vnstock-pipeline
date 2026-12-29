@@ -46,11 +46,13 @@ class VietnamStockRealDataProducer:
         self.market_close_hour = int(os.getenv('MARKET_CLOSE_HOUR', '15'))
         self.timezone = pytz.timezone('Asia/Ho_Chi_Minh')
         self.max_workers = int(os.getenv('MAX_WORKERS', '8'))
+        base_url = os.getenv("DNSE_BASE_URL", "").strip() or BASE_URL
         self.source = DnseClient(
-            os.getenv("DNSE_API_KEY", "").strip(),
-            os.getenv("DNSE_API_SECRET", "").strip(),
-            os.getenv("DNSE_BASE_URL", "").strip() or BASE_URL,
+            os.getenv("DNSE_API_KEY", "").strip(), os.getenv("DNSE_API_SECRET", "").strip(), base_url
         )
+        # Rows from any other address (the demo, DNSE's sandbox) must never look like market data.
+        self.data_source = "DNSE" if base_url == BASE_URL else "DEMO"
+        self.ignore_market_hours = os.getenv("IGNORE_MARKET_HOURS", "false").strip().lower() == "true"
         self.max_requests_per_minute = int(os.getenv("MAX_REQUESTS_PER_MINUTE", "100"))
         self.use_largecap_first = os.getenv("USE_LARGECAP_FIRST", "true").strip().lower() == "true"
         self.max_tickers_in_rotation = int(os.getenv("MAX_TICKERS_IN_ROTATION", "30"))
@@ -195,6 +197,8 @@ class VietnamStockRealDataProducer:
 
     def _is_market_open(self) -> bool:
         """Check if the Vietnam stock market is open (GMT+7)"""
+        if self.ignore_market_hours:
+            return True
         now_utc = datetime.now(pytz.utc)
         now_hcm = now_utc.astimezone(self.timezone)
         now_date = now_hcm.date()
@@ -245,7 +249,7 @@ class VietnamStockRealDataProducer:
             logger.error("Error fetching trades for %s: %s", ticker, e)
             return []
 
-        events = trades_to_events(trades, ticker, now)
+        events = trades_to_events(trades, ticker, now, self.data_source)
         if len(events) < len(trades):
             logger.warning("%s: skipped %s trades without price, volume or time", ticker, len(trades) - len(events))
 
@@ -282,7 +286,7 @@ class VietnamStockRealDataProducer:
         selected_tickers = self._select_tickers_for_cycle(per_cycle_limit)
         logger.info(
             f"Collecting REAL-TIME quotes for {len(selected_tickers)} tickers this cycle "
-            f"(limit={per_cycle_limit}/cycle, source=DNSE)"
+            f"(limit={per_cycle_limit}/cycle, source={self.data_source})"
         )
 
         success_count = 0
@@ -329,7 +333,7 @@ class VietnamStockRealDataProducer:
     def run_schedule(self):
         """Schedule real data collection"""
         logger.info("Starting Vietnam Stock REAL DATA Producer...")
-        logger.info("Using the DNSE Lightspeed API for matched trades")
+        logger.info(f"Data source: {self.data_source}")
         
         cycle_count = 0
         while True:
