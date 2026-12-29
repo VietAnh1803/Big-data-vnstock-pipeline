@@ -182,6 +182,7 @@ Test cũng không cần tài khoản Snowflake. Loader và dbt (adapter `dbt-sno
 | `tests/test_dbt_models.py` | dbt: phút chia qua hai lần nạp, lệnh đến trễ, dòng không hợp lệ, backfill, freshness |
 | `tests/test_dnse_client.py` | Gọi DNSE API: chữ ký, phân trang, lỗi giữa chừng |
 | `tests/test_spark_consumer.py`, `tests/test_producer.py`, `tests/test_trade_events.py` | Từ producer tới TimescaleDB |
+| `tests/test_dashboard_queries.py` | Số liệu trên dashboard: khối lượng cả phiên, tăng/giảm, mã không giao dịch hôm nay |
 | `airflow_tests/` | DAG: import, thứ tự task, retry, giờ kiểm tra freshness |
 
 Để chạy thêm các test cần TimescaleDB thật:
@@ -289,6 +290,7 @@ Thông số Spark (trigger 15 giây, tối đa 50.000 offset mỗi trigger, 200 
 ## Giới hạn đã biết
 
 - Một broker Kafka, replication factor 1. Spark chạy ở chế độ `local[*]`.
+- Dashboard tính tăng/giảm so với giá mở cửa của phiên, không phải giá tham chiếu như bảng giá thông thường, vì API lệnh khớp không gửi giá tham chiếu.
 - Chỉ có lệnh khớp lô chẵn (bảng G1). Lô lẻ và giao dịch thỏa thuận không được lấy, nên tổng khối lượng có thể thấp hơn số liệu toàn thị trường.
 - `TURNOVER` tính theo đơn vị giá của nguồn (nghìn đồng).
 - Chưa đặt compression hoặc retention cho TimescaleDB.
@@ -310,7 +312,9 @@ dags/vnstock_warehouse.py                  DAG Airflow
 warehouse/                                 dbt project
   models/staging, silver, dw               Bronze -> Silver -> dimension, fact, view
   tests/                                   hai test đối chiếu giữa các tầng
-dashboard/ssi_style_dashboard.py
+dashboard/
+  ssi_style_dashboard.py                   các trang Streamlit
+  queries.py                               khối lượng và tăng/giảm cả phiên của từng mã
 scripts/
   timescaledb_init.sql
   snowflake/                               01_setup (chạy tay một lần), 02_tables (loader tự chạy)
