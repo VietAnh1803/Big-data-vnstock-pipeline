@@ -16,7 +16,7 @@ ENV JAVA_HOME=/usr/lib/jvm/default-java
 ENV PATH=$JAVA_HOME/bin:$PATH
 
 # Copy requirements and install Python dependencies
-COPY requirements.txt .
+COPY requirements/spark-consumer.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy Spark consumer application

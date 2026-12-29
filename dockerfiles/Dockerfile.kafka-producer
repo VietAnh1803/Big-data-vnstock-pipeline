@@ -16,7 +16,7 @@ ENV TZ=Asia/Ho_Chi_Minh
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
 # Copy requirements and install Python dependencies
-COPY requirements.txt .
+COPY requirements/producer.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy producer files
