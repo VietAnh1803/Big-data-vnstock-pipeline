@@ -1,0 +1,26 @@
+FROM apache/airflow:slim-3.4.1-python3.11
+
+# The loader and dbt get their own environment, so their packages and Airflow's do not mix.
+USER root
+RUN install -d -o airflow -g root /opt/warehouse /opt/pipeline
+USER airflow
+WORKDIR /opt/pipeline
+
+COPY requirements/warehouse.txt requirements/warehouse.txt
+RUN python -m venv /opt/warehouse \
+    && /opt/warehouse/bin/pip install --no-cache-dir -r requirements/warehouse.txt
+
+COPY --chown=airflow:root warehouse warehouse
+RUN cd warehouse && /opt/warehouse/bin/dbt deps
+
+COPY consumers/snowflake_sync_job.py consumers/
+COPY scripts/snowflake scripts/snowflake
+COPY dags dags
+
+ENV AIRFLOW__CORE__DAGS_FOLDER=/opt/pipeline/dags \
+    AIRFLOW__CORE__LOAD_EXAMPLES=False \
+    DBT_TARGET_PATH=/tmp/dbt/target \
+    DBT_LOG_PATH=/tmp/dbt/logs
+
+# One container with the scheduler, DAG processor, triggerer and UI. Metadata is SQLite in AIRFLOW_HOME.
+CMD ["standalone"]

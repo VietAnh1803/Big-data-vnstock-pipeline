@@ -1,0 +1,57 @@
+# The warehouse part of the pipeline with made-up trades. Needs no Snowflake account and no market API:
+# Snowflake is replaced by the fakesnow emulator, which keeps its data in memory.
+# Usage: see "Chạy thử DAG" in README.md.
+name: vnstock-demo
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg15
+    environment:
+      POSTGRES_DB: stock_db
+      POSTGRES_USER: stock_app
+      POSTGRES_PASSWORD: demo-only
+    volumes:
+      - ./scripts/timescaledb_init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      # Over TCP, which the server only accepts after init.sql has run.
+      test: ["CMD-SHELL", "pg_isready -h localhost -U stock_app -d stock_db"]
+      interval: 5s
+      retries: 20
+
+  snowflake-emulator:
+    image: python:3.11-slim
+    command: sh -c "pip install -q --root-user-action=ignore fakesnow[server]==0.15.1 && python /app/emulator.py"
+    volumes:
+      - ./tests/emulator.py:/app/emulator.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8000), 2)"]
+      interval: 5s
+      retries: 40
+
+  airflow:
+    build:
+      context: .
+      dockerfile: dockerfiles/Dockerfile.airflow
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      snowflake-emulator:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: timescaledb
+      POSTGRES_PASSWORD: demo-only
+      SNOWFLAKE_ACCOUNT: fakesnow
+      SNOWFLAKE_USER: fake
+      SNOWFLAKE_PASSWORD: fake
+      SNOWFLAKE_HOST: snowflake-emulator
+      SNOWFLAKE_PORT: 8000
+      SNOWFLAKE_PROTOCOL: http
+    volumes:
+      - ./tests/sample_trades.py:/opt/pipeline/tests/sample_trades.py:ro
+      - ./airflow_tests:/opt/pipeline/airflow_tests:ro
+    ports:
+      - "127.0.0.1:18083:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      retries: 30
