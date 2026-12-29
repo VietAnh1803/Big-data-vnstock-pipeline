@@ -14,7 +14,7 @@ Mục tiêu chính:
 ## 2. Kiến trúc tổng thể
 
 ```
-VNStock API
+DNSE Lightspeed API
    ↓
 Kafka Producer  →  Kafka topic: realtime_quotes (số partition mặc định theo docker-compose, thường 3)
    ↓
@@ -50,7 +50,7 @@ Kafka UI, Spark UI  ←  reverse proxy :18082  (/kafka/, /spark/)
 - Tickers: `TICKERS_FILE` (mặc định `data/top200_tickers.txt`).
 - Chu kỳ và worker: biến môi trường trong compose (`COLLECTION_INTERVAL`, `MAX_WORKERS`, v.v.).
 - Key message: ticker (partition theo mã trong cùng topic).
-- Một message là một lệnh khớp. Producer lấy trang lệnh gần nhất của mã và chỉ gửi những lệnh chưa gửi.
+- Một message là một lệnh khớp. Producer lấy các lệnh kể từ lệnh cuối cùng đã gửi và chỉ gửi những lệnh chưa gửi.
 
 ### 3.2 Spark → TimescaleDB
 

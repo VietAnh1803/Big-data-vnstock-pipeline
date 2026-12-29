@@ -1,91 +1,101 @@
-"""One provider page -> one event per matched trade, with nothing made up."""
+"""DNSE rows -> one event per matched trade, with nothing made up."""
 
 from datetime import datetime
 
-import pandas as pd
 import pytz
+from fake_dnse import day_of_trades
 
-from kafka_producers.trade_events import event_key, page_to_events
+from kafka_producers.trade_events import event_key, missing_shares, trades_to_events
 
 POLLED_AT = datetime.now(pytz.timezone("Asia/Ho_Chi_Minh")).replace(2026, 1, 14, 10, 0, 0, 0)
 
 
-def kbs_page(*trades):
-    """A page as vnstock returns it for KBS: newest first, naive Vietnam time."""
-    rows = [
-        {"time": pd.Timestamp(time), "price": price, "volume": volume, "match_type": "buy", "id": f"{time}_{price}_{volume}"}
-        for time, price, volume in trades
+def events_of(*trades):
+    """Newest first, as the API may send them."""
+    return trades_to_events(day_of_trades(*trades)[::-1], "HPG", POLLED_AT)
+
+
+def test_volume_is_the_size_of_one_trade_in_shares():
+    first, second = events_of(("09:15:03.070", 25.0, 100), ("09:15:09.500", 25.5, 300))
+
+    assert (first["volume"], second["volume"]) == (100, 300)
+
+
+def test_volume_unit_agrees_with_the_documented_examples():
+    """matchQtty * 10 is the only reading that gives DNSE's own grossTradeAmount (billion VND)."""
+    documented = [
+        # totalVolumeTraded, price in thousand VND, grossTradeAmount
+        (12070, 87.872, 10.60617),  # REST example, with its average price
+        (1184240, 24.25, 287.17458),  # WebSocket example, no average: its open price, low 24.15, high 24.35
     ]
-    return pd.DataFrame(rows[::-1])
+    for total, price, amount in documented:
+        row = day_of_trades(("10:29:51.070", price, 100))[0] | {"totalVolumeTraded": total}
+        [event] = trades_to_events([row], "HPG", POLLED_AT)
+        value = int(event["trade_id"]) * price * 1_000 / 1e9
+        assert abs(value - amount) / amount < 0.001
 
 
-def test_session_prices_are_null_when_the_provider_does_not_send_them():
-    [event] = page_to_events(kbs_page(("2026-01-14 09:15:03", 25.0, 100)), "HPG", POLLED_AT)
+def test_event_time_is_the_match_time_in_vietnam_with_milliseconds():
+    [event] = events_of(("09:15:03.070", 25.0, 100))
 
-    assert event["price"] == 25.0
-    assert [event[name] for name in ("high", "low", "open_price", "close_price")] == [None] * 4
-    assert event["change"] is None and event["percent_change"] is None
-
-
-def test_session_prices_are_passed_through_when_present():
-    page = kbs_page(("2026-01-14 09:15:03", 25.0, 100)).assign(high=25.4, low=24.6, open=24.9)
-
-    [event] = page_to_events(page, "HPG", POLLED_AT)
-
-    assert (event["high"], event["low"], event["open_price"]) == (25.4, 24.6, 24.9)
-
-
-def test_event_time_is_the_match_time_not_the_polling_time():
-    [event] = page_to_events(kbs_page(("2026-01-14 09:15:03", 25.0, 100)), "HPG", POLLED_AT)
-
-    assert event["trade_time"] == "2026-01-14T09:15:03+07:00"
+    assert event["trade_time"] == "2026-01-14T09:15:03.070+07:00"
     assert event["ingest_time"].startswith("2026-01-14T10:00:00")
 
 
-def test_bare_clock_time_belongs_to_the_polling_day():
-    page = pd.DataFrame([{"time": "09:15:03", "price": 25.0, "volume": 100}])
+def test_both_documented_time_formats_give_the_same_key():
+    row = day_of_trades(("09:15:03.070", 25.0, 100))[0]
+    iso = row | {"time": "2026-01-14T09:15:03.070"}
 
-    [event] = page_to_events(page, "HPG", POLLED_AT)
-
-    assert event["trade_time"] == "2026-01-14T09:15:03+07:00"
-
-
-def test_events_are_ordered_and_change_is_against_the_previous_trade():
-    page = kbs_page(("2026-01-14 09:15:03", 25.0, 100), ("2026-01-14 09:15:09", 25.5, 300))
-
-    first, second = page_to_events(page, "HPG", POLLED_AT)
-
-    assert (first["price"], second["price"]) == (25.0, 25.5)
-    assert (second["change"], second["percent_change"]) == (0.5, 2.0)
+    assert event_key(trades_to_events([row], "HPG", POLLED_AT)[0]) == event_key(
+        trades_to_events([iso], "HPG", POLLED_AT)[0]
+    )
 
 
-def test_identical_trades_in_one_second_keep_separate_keys():
-    same = ("2026-01-14 09:15:03", 25.0, 100)
+def test_identical_trades_in_one_millisecond_keep_separate_keys():
+    same = ("09:15:03.070", 25.0, 100)
 
-    events = page_to_events(kbs_page(same, same, same), "HPG", POLLED_AT)
+    events = events_of(same, same, same)
 
     assert len({event_key(event) for event in events}) == 3
 
 
-def test_polling_the_same_trades_again_gives_the_same_keys():
-    trades = [("2026-01-14 09:15:03", 25.0, 100), ("2026-01-14 09:15:03", 25.0, 100), ("2026-01-14 09:15:09", 25.5, 300)]
-    first_poll = page_to_events(kbs_page(*trades), "HPG", POLLED_AT)
-    # The next page is cut in the middle of 09:15:03 and has one new trade.
-    second_poll = page_to_events(kbs_page(*trades[1:], ("2026-01-14 09:16:00", 25.6, 50)), "HPG", POLLED_AT)
+def test_sorting_the_keys_as_text_gives_the_matching_order():
+    """The consumer loads by (time, trade_id), which decides the open and close of a minute."""
+    events = events_of(("09:15:03.070", 25.0, 9_900), ("09:15:03.070", 25.1, 200), ("09:15:03.070", 25.2, 100))
 
-    new = {event_key(e) for e in second_poll} - {event_key(e) for e in first_poll}
+    assert [event["price"] for event in events] == [25.0, 25.1, 25.2]
+    assert sorted(events, key=event_key) == events
 
-    assert [time for _, time, _ in new] == ["2026-01-14T09:16:00+07:00"]
+
+def test_a_page_cut_anywhere_gives_the_same_keys():
+    rows = day_of_trades(("09:15:03.070", 25.0, 100), ("09:15:03.070", 25.0, 100), ("09:15:09.000", 25.5, 300))
+
+    whole_day = trades_to_events(rows, "HPG", POLLED_AT)
+    later_page = trades_to_events(rows[1:], "HPG", POLLED_AT)
+
+    assert [event_key(e) for e in later_page] == [event_key(e) for e in whole_day[1:]]
+
+
+def test_change_is_against_the_previous_trade_and_session_prices_come_from_the_source():
+    first, second = events_of(("09:15:03.070", 25.0, 100), ("09:15:09.000", 25.5, 300))
+
+    assert first["change"] is None and first["percent_change"] is None
+    assert (second["change"], second["percent_change"]) == (0.5, 2.0)
+    assert (second["open_price"], second["high"], second["low"]) == (25.0, 25.5, 25.0)
+    assert second["close_price"] is None
+
+
+def test_a_trade_that_was_not_received_shows_up_in_the_running_total():
+    events = events_of(("09:15:03.070", 25.0, 100), ("09:15:05.000", 25.0, 700), ("09:15:09.000", 25.5, 300))
+
+    assert missing_shares(events, total_before=0) == 0
+    assert missing_shares([events[0], events[2]], total_before=0) == 700
+    assert missing_shares(events[2:], total_before=800) == 0
 
 
 def test_trades_without_price_volume_or_time_are_skipped():
-    page = pd.DataFrame(
-        [
-            {"time": "2026-01-14 09:15:03", "price": None, "volume": 100},
-            {"time": "2026-01-14 09:15:04", "price": 25.0, "volume": None},
-            {"time": "not a time", "price": 25.0, "volume": 100},
-            {"time": "2026-01-14 09:15:05", "price": 25.0, "volume": 100},
-        ]
-    )
+    good = day_of_trades(("09:15:05.000", 25.0, 100))[0]
+    bad = [good | {"matchPrice": None}, good | {"matchQtty": None}, good | {"totalVolumeTraded": None}]
+    bad += [good | {"time": "not a time"}, good | {"time": None}]
 
-    assert [e["quote_time"] for e in page_to_events(page, "HPG", POLLED_AT)] == ["09:15:05"]
+    assert [e["quote_time"] for e in trades_to_events(bad + [good], "HPG", POLLED_AT)] == ["09:15:05"]

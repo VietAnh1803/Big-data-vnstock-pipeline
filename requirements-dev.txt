@@ -1,4 +1,4 @@
-# Test dependencies. vnstock is left out on purpose: the tests use hand-made pages.
+# Test dependencies. The tests call a local stand-in for the DNSE API and need no key.
 # Airflow is not here either; its test runs in its own CI job (see README.md).
 -r requirements/warehouse.txt
 pytest==8.4.2
@@ -8,4 +8,5 @@ pandas==2.0.3
 numpy==1.24.3
 pytz==2023.3
 kafka-python==2.0.2
+requests==2.32.4
 pyspark==3.5.0

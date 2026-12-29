@@ -95,7 +95,7 @@ services:
       timeout: 10s
       retries: 3
 
-  # Real Data Producer - VNStock API Integration
+  # Real Data Producer - matched trades from the DNSE Lightspeed API
   real-data-producer:
     build:
       context: .
@@ -107,13 +107,13 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       COLLECTION_INTERVAL: ${COLLECTION_INTERVAL:-10}
-      MAX_WORKERS: ${MAX_WORKERS:-24}
-      VNSTOCK_MAX_REQUESTS_PER_MINUTE: ${VNSTOCK_MAX_REQUESTS_PER_MINUTE:-20}
-      VNSTOCK_USE_LARGECAP_FIRST: ${VNSTOCK_USE_LARGECAP_FIRST:-true}
-      VNSTOCK_MAX_TICKERS_IN_ROTATION: ${VNSTOCK_MAX_TICKERS_IN_ROTATION:-30}
-      VNSTOCK_INTRADAY_PAGE_SIZE: ${VNSTOCK_INTRADAY_PAGE_SIZE:-100}
-      VNSTOCK_SOURCE: ${VNSTOCK_SOURCE:-KBS}
-      VNSTOCK_API_KEY: ${VNSTOCK_API_KEY:-}
+      MAX_WORKERS: ${MAX_WORKERS:-8}
+      DNSE_API_KEY: ${DNSE_API_KEY:-}
+      DNSE_API_SECRET: ${DNSE_API_SECRET:-}
+      DNSE_BASE_URL: ${DNSE_BASE_URL:-}
+      MAX_REQUESTS_PER_MINUTE: ${MAX_REQUESTS_PER_MINUTE:-100}
+      MAX_TICKERS_IN_ROTATION: ${MAX_TICKERS_IN_ROTATION:-30}
+      USE_LARGECAP_FIRST: ${USE_LARGECAP_FIRST:-true}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TICKERS_FILE: /app/data/top200_tickers.txt
     volumes:

@@ -2163,7 +2163,7 @@ class SSIStyleDashboard:
         st.markdown("---")
         st.markdown("### Vietnam Stock Market Dashboard")
         st.markdown(f"**Khu Vực Hiện Tại:** {section}")
-        st.markdown("**Nền Tảng:** Kafka + PostgreSQL + Streamlit | **Nguồn:** VNStock Real-time")
+        st.markdown("**Nền Tảng:** Kafka + PostgreSQL + Streamlit | **Nguồn:** DNSE")
         st.markdown(f"**Cập Nhật (Giờ VN):** {self._now_vn().strftime('%Y-%m-%d %H:%M:%S')}")
 
 def main():
